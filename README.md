@@ -1,5 +1,7 @@
 # AINPC - LLM-Driven Utility AI System for Unreal Engine 5
 
+[AI 项目资料](AI/README.md) · [需求文档](AI/需求文档.md) · [功能看板](AI/FEATURES.md) · [英灵殿 · 荣耀榜](AI/英灵殿/荣耀榜.md)
+
 <div align="center">
 
 **UE5-Based LLM-Utility AI Hybrid Architecture**  
@@ -222,7 +224,7 @@ We maintain a detailed documentation library. Please visit **[📚 Knowledge Bas
 *   [**System Architecture Analysis**](docs/analysis/DataFlow_Analysis.md)
 *   [**Bug Fix Guide**](docs/guides/BugFixes_Patch.md)
 *   [**API Configuration Guide**](docs/guides/LLM_Config_Guide.md)
-*   [**Git Commit Log**](docs/GIT_COMMIT_MESSAGES.md)
+*   [**Git Commit Log**](AI/maintenance/history/GIT_COMMIT_MESSAGES.md)
 
 ---
 

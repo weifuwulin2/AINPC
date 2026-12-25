@@ -72,11 +72,11 @@
 
 ## 开发与验证
 
-本版本是本机 UE 5.9 的可玩开发版本。启动器通过 -Emberwatch 参数启用村庄，使用已编译的 AINPCEditor 模块，默认引擎在 `D:\Unreal\UE_5.9`，可通过 UE_ROOT 改路径。换电脑需先安装 UE 5.9，启用 StateTree 和 GameplayStateTree，编译 AINPCEditor（Win64 Development）。Blueprint Assist 是可选的编辑器插件。[项目需求文档](../需求文档.md)记录用户的原始要求与后续补充。
+本版本是本机 UE 5.9 的可玩开发版本。启动器通过 -Emberwatch 参数启用村庄，使用已编译的 AINPCEditor 模块，默认引擎在 `D:\Unreal\UE_5.9`，可通过 UE_ROOT 改路径。换电脑需先安装 UE 5.9，启用 StateTree 和 GameplayStateTree，编译 AINPCEditor（Win64 Development）。Blueprint Assist 是可选的编辑器插件。[项目需求文档](../AI/需求文档.md)记录用户的原始要求与后续补充。
 
 `Play.cmd` 启动时，若已配置密钥，游戏使用 `deepseek-flash`。在线对话会把输入内容、角色资料与游戏记忆等上下文发给模型服务。NPC 自主交流也会产生 API 费用。请勿输入敏感信息。没有密钥或运行 `Play.cmd -NoAINPCLLM` 时，日常工作、观察、记忆与本地台词继续运行，自由对话没有在线回复。详见[配置说明](../docs/guides/LLM_Config_Guide.md)。
 
-[村庄源码](../Source/AINPC/Private/Ember) · [状态定义](../Source/AINPC/Public/Ember) · [底层系统检查](../docs/AINPC_Reliability_Report.md)
+[村庄源码](../Source/AINPC/Private/Ember) · [状态定义](../Source/AINPC/Public/Ember) · [底层系统检查](../AI/reports/2026-12-24/AINPC_Reliability_Report.md)
 
 DeepSeek Flash 参与场景、对白、行为和测试草稿。审查和实机验证后的代码位于工程 Source 里，草稿不参与运行。场景使用本工程已有的 WindmillValley 资产和程序搭建的建筑，人物仍使用原型模型。
 

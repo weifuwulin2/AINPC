@@ -1,0 +1,4 @@
+interface:
+  display_name: "gamedev-work"
+  short_description: "按 AINPC 项目架构分配开发任务、复用 UE 5.9 窗口并验证结果"
+  default_prompt: "用 $gamedev-work 处理当前 AINPC 任务，按职责分派并报告实际验收结果。"

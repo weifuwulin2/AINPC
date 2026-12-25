@@ -70,6 +70,7 @@ Saved/*
 
 # Compiled source files for the engine to use
 Intermediate/*
+/Test/Intermediate/
 Plugins/**/Intermediate/*
 
 # Cache files for the editor to use
@@ -77,3 +78,6 @@ DerivedDataCache/*
 
 # Documentation files (详细文档保留在本地)
 
+# Keep local AI drafts and worker receipts out of version control.
+/AI/Archive/
+/AI/**/__pycache__/
