@@ -1,10 +1,15 @@
 ﻿#include "Characters/NarrativeCompanion.h"
+#include "Social/SocialGameplayTags.h"
 #include "Components/CognitionComponent.h"
 #include "Components/SensoryComponent.h"
 #include "Subsystems/NarrativeHistorySubsystem.h"
 #include "Subsystems/PlayerSquadSubsystem.h"
 #include "Kismet/GameplayStatics.h"
 #include "AIController.h"
+#include "Components/UtilityAIComponent.h"
+#include "Actions/Action_SmartObject.h"
+#include "Actions/Action_Flee.h"
+#include "Actions/Action_Attack.h"
 
 ANarrativeCompanion::ANarrativeCompanion()
 {
@@ -36,6 +41,7 @@ void ANarrativeCompanion::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
 
+
 	if (bIsFollowing)
 	{
 		AAIController* AI = Cast<AAIController>(GetController());
@@ -43,6 +49,13 @@ void ANarrativeCompanion::Tick(float DeltaTime)
 
 		// Don't follow if we are busy fighting (have a focus actor)
 		if (AI->GetFocusActor()) return;
+
+		// Following must not replace an active object's path, combat or escape.
+		if (const auto* Utility = AI->FindComponentByClass<UUtilityAIComponent>())
+		{
+			const auto* Action = Utility->CurrentAction;
+			if (Action && (Action->IsA<UAction_SmartObject>() || Action->IsA<UAction_Flee>() || Action->IsA<UAction_Attack>())) return;
+		}
 
 		if (AActor* Leader = GetLeader())
 		{
@@ -99,6 +112,20 @@ void ANarrativeCompanion::OnSensoryEvent(const FSemanticEvent& Event)
 	{
 		// Tag specific actors involved
 		// We could add Faction tags here if we had access to them easily
+	}
+
+	// The controller handles direct speech. Passive recognition only records history.
+	const APawn* SeenPawn = Cast<APawn>(Event.Target.Get());
+	const bool bNeutralSight = Event.Verb == AINPCTags::Perception_Vision && Event.Magnitude <= .5f &&
+		SeenPawn && SeenPawn->IsPlayerControlled();
+	if (bNeutralSight || Event.Verb == AINPCTags::Social_Chat)
+	{
+		if (UWorld* World = GetWorld())
+		{
+			if (auto* Director = World->GetSubsystem<UNarrativeHistorySubsystem>())
+				Director->RecordEvent(FString::Printf(TEXT("[Witnessed] %s"), *Event.Content), RecordTags);
+		}
+		return;
 	}
 
 	// 2. Determine Event Type & Call appropriate Director API
@@ -183,7 +210,7 @@ void ANarrativeCompanion::ObserveNPCDeath(AActor* Victim, AActor* Killer)
 			// Comment on the death
 			if (UCognitionComponent* Cognition = GetCognitionComp())
 			{
-				FString VictimName = Victim ? Victim->GetActorLabel() : TEXT("Someone");
+				FString VictimName = Victim ? Victim->GetActorNameOrLabel() : TEXT("Someone");
 				Cognition->ProcessStimulus(FString::Printf(TEXT("I just witnessed %s die!"), *VictimName));
 			}
 		}

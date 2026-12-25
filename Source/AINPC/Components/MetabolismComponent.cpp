@@ -73,6 +73,13 @@ void UMetabolismComponent::TickComponent(float DeltaTime, ELevelTick TickType, F
     // Physiological needs (Time passing increases needs)
     // ✅ NEW: Skip increasing a need if the NPC is currently satisfying it
     
+    // A village day lasts 48 minutes. Scale passive needs only, preserving authored
+    // differences between NPCs and the real-time pace of actions, mood and threat.
+    const bool bResident = CachedController && CachedController->bEvaluateResidentNeeds;
+    const float HungerSeconds = DeltaTime * (bResident ? .25f : 1.f);
+    const float FatigueSeconds = DeltaTime * (bResident ? .15f : 1.f);
+    const float SocialSeconds = DeltaTime * (bResident ? .2f : 1.f);
+
     // Get current ActivityTag from UtilityAIComponent
     FGameplayTag CurrentActivityTag;
     if (CachedController && CachedController->UtilityComp && CachedController->UtilityComp->CurrentAction)
@@ -84,28 +91,28 @@ void UMetabolismComponent::TickComponent(float DeltaTime, ELevelTick TickType, F
     // Skip if currently eating
     if (!CurrentActivityTag.MatchesTag(FGameplayTag::RequestGameplayTag("Interaction.Eat")))
     {
-        State->Hunger = FMath::Clamp(State->Hunger + (HungerRate * DeltaTime), 0.0f, 1.0f);
+        State->Hunger = FMath::Clamp(State->Hunger + (HungerRate * HungerSeconds), 0.0f, 1.0f);
     }
     
     // 疲劳 (Fatigue = 疲劳度，时间流逝增加疲劳度)
     // Skip if currently resting/sleeping
     if (!CurrentActivityTag.MatchesTag(FGameplayTag::RequestGameplayTag("Interaction.Rest")))
     {
-        State->Fatigue = FMath::Clamp(State->Fatigue + (EnergyRate * DeltaTime), 0.0f, 1.0f);
+        State->Fatigue = FMath::Clamp(State->Fatigue + (EnergyRate * FatigueSeconds), 0.0f, 1.0f);
     }
     
     // 无聊 (Boredom = 缺乏刺激，时间流逝增加无聊感)
     // Skip if currently working (any Work.* activity)
     if (!CurrentActivityTag.MatchesTag(FGameplayTag::RequestGameplayTag("Interaction.Work")))
     {
-        State->Boredom = FMath::Clamp(State->Boredom + (BoredomRate * DeltaTime), 0.0f, 1.0f);
+        State->Boredom = FMath::Clamp(State->Boredom + (BoredomRate * SocialSeconds), 0.0f, 1.0f);
     }
     
     // 孤独 (Loneliness = 缺乏社交，时间流逝增加孤独感)
     // Skip if currently socializing (Talk/Social)
     if (!CurrentActivityTag.MatchesTag(FGameplayTag::RequestGameplayTag("Interaction.Social")))
     {
-        State->Loneliness = FMath::Clamp(State->Loneliness + (LonelinessRate * DeltaTime), 0.0f, 1.0f);
+        State->Loneliness = FMath::Clamp(State->Loneliness + (LonelinessRate * SocialSeconds), 0.0f, 1.0f);
     }
 
     // 🔍 调试日志：每 5 秒打印一次状态
@@ -115,10 +122,18 @@ void UMetabolismComponent::TickComponent(float DeltaTime, ELevelTick TickType, F
     {
         AINPC_LOG(Warning, "%s - Hg:%.2f Ft:%.2f Bd:%.2f Ln:%.2f", 
                *CachedController->GetName(), State->Hunger, State->Fatigue, State->Boredom, State->Loneliness);
+#if WITH_DEV_AUTOMATION_TESTS
+        if (CachedController->bEvaluateResidentNeeds && FParse::Param(FCommandLine::Get(),TEXT("EmberwatchQA")))
+        {
+            const auto* U = CachedController->UtilityComp;
+            UE_LOG(LogTemp,Log,TEXT("NeedsQA %s %s mood=%s hunger=%.2f loneliness=%.2f action=%s"),
+                *CachedController->GetName(), *GetNameSafe(CachedController->GetPawn()),
+                *UEnum::GetValueAsString(CachedController->CurrentEmotion), State->Hunger, State->Loneliness,
+                U && U->CurrentAction ? *U->CurrentAction->ActionName : TEXT("None"));
+        }
+#endif
         LastDebugLogTime = CurrentTime;
         
-        // Note: Emotion calculation is now only done by LLM + score decay
-        // EmotionEvaluator is NOT called here - LLM controls emotion, score just decays
     }
 
 
@@ -181,39 +196,46 @@ void UMetabolismComponent::TickComponent(float DeltaTime, ELevelTick TickType, F
         bWasThreatened = false;
     }
 
-    // === 3. 情绪分数衰减（简化版）===
-    // Emotion Score Decay (Simplified)
-    // 每 10 秒衰减 0.2，当 Score < 0.3 时变回 Neutral
-    float EmotionDecayTime = GetWorld()->GetTimeSeconds();
-    
-    // 5秒迭代一次，每次 -0.2，总共约20秒衰减完毕 (1.0 -> 0.2 需要4次)
-    // Iterate every 5 seconds, -0.2 each time, total decay ~20s
+    // Explicit replies retain the existing decay. Re-evaluate local needs on that same cadence.
+    const float EmotionDecayTime = GetWorld()->GetTimeSeconds();
     if (EmotionDecayTime - LastEmotionDecayTime > 5.0f)
     {
         LastEmotionDecayTime = EmotionDecayTime;
-        
-        // 衰减情绪分数
-        if (State->CurrentEmotionScore > 0.0f)
+
+        if (CachedController && CachedController->bEvaluateResidentNeeds && !CachedController->bExplicitMood)
         {
+            CachedController->RefreshResidentEmotion();
+        }
+        else if (State->CurrentEmotionScore > 0.0f)
+        {
+            // 衰减情绪分数
             float OldScore = State->CurrentEmotionScore;
             State->CurrentEmotionScore -= 0.2f;
             State->CurrentEmotionScore = FMath::Max(State->CurrentEmotionScore, 0.0f);
-            
+
             AINPC_LOG(Warning, "🎭 Emotion Score Decay: %.2f -> %.2f", OldScore, State->CurrentEmotionScore);
-            
+
             // 当分数降到阈值以下，变回 Neutral
             if (State->CurrentEmotionScore < 0.3f && State->CurrentEmotion != EEmotionState::Neutral)
             {
-                AINPC_LOG(Warning, "🎭 Emotion Score %.2f < 0.3, resetting to Neutral", 
-                       State->CurrentEmotionScore);
-                
-                State->CurrentEmotion = EEmotionState::Neutral;
-                if (CachedController)
+                if (CachedController && CachedController->bEvaluateResidentNeeds)
                 {
-                    CachedController->CurrentEmotion = EEmotionState::Neutral;
-                    if (CachedController->EmotionDisplayComp)
+                    CachedController->bExplicitMood = false;
+                    CachedController->RefreshResidentEmotion();
+                }
+                else
+                {
+                    AINPC_LOG(Warning, "🎭 Emotion Score %.2f < 0.3, resetting to Neutral",
+                           State->CurrentEmotionScore);
+
+                    State->CurrentEmotion = EEmotionState::Neutral;
+                    if (CachedController)
                     {
-                        CachedController->EmotionDisplayComp->ShowEmotion("Neutral");
+                        CachedController->CurrentEmotion = EEmotionState::Neutral;
+                        if (CachedController->EmotionDisplayComp)
+                        {
+                            CachedController->EmotionDisplayComp->ShowEmotion("Neutral");
+                        }
                     }
                 }
             }

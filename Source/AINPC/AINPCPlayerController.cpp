@@ -9,7 +9,10 @@
 #include "AINPC.h"
 #include "Widgets/Input/SVirtualJoystick.h"
 #include "UI/PlayerDialogueWidget.h"
+#include "Components/EditableTextBox.h"
 #include "Components/SensoryComponent.h"
+#include "Components/CognitionComponent.h"
+#include "Engine/Engine.h"
 #include "EngineUtils.h"
 #include "Kismet/GameplayStatics.h"
 
@@ -82,21 +85,31 @@ void AAINPCPlayerController::ToggleChat()
 
         if (ChatWidgetInstance)
         {
-            bool bIsVisible = ChatWidgetInstance->GetVisibility() == ESlateVisibility::Visible;
-            if (bIsVisible)
+            if (bChatOpen)
             {
                 // Hide and Return to Game
+                bChatOpen = false;
                 ChatWidgetInstance->SetVisibility(ESlateVisibility::Hidden);
+                if (UEditableTextBox* ChatBox = Cast<UEditableTextBox>(ChatWidgetInstance->GetWidgetFromName(TEXT("EditableTextBox_45"))))
+                {
+                    ChatBox->SetText(FText::GetEmpty());
+                }
                 FInputModeGameOnly InputMode;
                 SetInputMode(InputMode);
                 SetShowMouseCursor(false);
             }
             else
             {
-                // Show and Focus UI (use GameAndUI so player can still press T to close)
+                // Keep the existing Blueprint T binding. Focus the actual editable child.
+                bChatOpen = true;
                 ChatWidgetInstance->SetVisibility(ESlateVisibility::Visible);
                 FInputModeGameAndUI InputMode;
-                InputMode.SetWidgetToFocus(ChatWidgetInstance->TakeWidget());
+                UWidget* FocusWidget = ChatWidgetInstance->GetWidgetFromName(TEXT("EditableTextBox_45"));
+                if (!FocusWidget)
+                {
+                    FocusWidget = ChatWidgetInstance;
+                }
+                InputMode.SetWidgetToFocus(FocusWidget->TakeWidget());
                 InputMode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
                 InputMode.SetHideCursorDuringCapture(false);
                 SetInputMode(InputMode);
@@ -108,13 +121,14 @@ void AAINPCPlayerController::ToggleChat()
 
 void AAINPCPlayerController::HandleChatMessage(const FString& Message)
 {
-    if (Message.IsEmpty()) return;
+    if (!bChatOpen) return;
+    if (Message.TrimStartAndEnd().IsEmpty()) return;
 
     // 1. Log Player's Speech
     UE_LOG(LogTemp, Log, TEXT("[Player] Said: %s"), *Message);
 
     // 2. Hide UI
-    ToggleChat(); 
+    ToggleChat();
 
     // 3. Propagate to nearby NPCs
     APawn* MyPawn = GetPawn();
@@ -134,7 +148,7 @@ void AAINPCPlayerController::HandleChatMessage(const FString& Message)
         APawn* NPC = *It;
         if (NPC == MyPawn) continue;
         if (!IsValid(NPC) || NPC->IsPendingKillPending()) continue;
-        if (NPC->ActorHasTag("Dead")) continue;
+        if (NPC->ActorHasTag("Dead") || NPC->ActorHasTag("Status.Dead")) continue;
 
         AController* NPCCon = NPC->GetController();
         if (!NPCCon) continue;
@@ -171,11 +185,28 @@ void AAINPCPlayerController::HandleChatMessage(const FString& Message)
                  Sensory->ReceiveSpeech(MyPawn, Message);
                  UE_LOG(LogTemp, Warning, TEXT("[Chat] 🗣️ Sent message to: %s (Dist: %.1fm, Score: %.2f)"),
                      *BestTarget->GetName(), FMath::Sqrt(BestDistSq)/100.0f, BestScore);
+
+                 if (UCognitionComponent* Cognition = NPCController->FindComponentByClass<UCognitionComponent>())
+                 {
+                     if (!Cognition->IsDialogueOnline())
+                     {
+                         if (GEngine)
+                         {
+                             GEngine->AddOnScreenDebugMessage(-1, 4.0f, FColor::Orange,
+                                 TEXT("这位角色当前无法在线回复。"));
+                         }
+                     }
+                 }
              }
          }
     }
     else
     {
         UE_LOG(LogTemp, Warning, TEXT("[Chat] ❌ No valid NPC found near player (Range 15m)."));
+        if (GEngine)
+        {
+            GEngine->AddOnScreenDebugMessage(-1, 4.0f, FColor::Orange,
+                TEXT("附近15米内没有可对话的NPC。"));
+        }
     }
 }

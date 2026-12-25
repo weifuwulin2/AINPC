@@ -7,7 +7,7 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Kismet/GameplayStatics.h"
 #include "NavigationSystem.h"
-#include "EngineUtils.h"
+#include "Kismet/KismetSystemLibrary.h"
 #include "AINPC.h"
 
 UAction_Flee::UAction_Flee()
@@ -189,9 +189,14 @@ bool UAction_Flee::FindClosestThreat(AAIController* Controller)
 	AActor* BestThreat = nullptr;
 	
 	// Search for actors with threat tags
-	for (TActorIterator<AActor> It(World); It; ++It)
+	TArray<AActor*> Nearby;
+	UKismetSystemLibrary::SphereOverlapActors(ControlledPawn, ControlledPawn->GetActorLocation(),
+		FMath::Max(NavSearchRadius, MaxFleeDistance), {UEngineTypes::ConvertToObjectType(ECC_Pawn),
+		UEngineTypes::ConvertToObjectType(ECC_WorldDynamic), UEngineTypes::ConvertToObjectType(ECC_WorldStatic)},
+		AActor::StaticClass(), {ControlledPawn}, Nearby);
+	for (AActor* Candidate : Nearby)
 	{
-		AActor* Candidate = *It;
+		if (!IsValid(Candidate) || Candidate->ActorHasTag("Dead") || Candidate->ActorHasTag("Status.Dead")) continue;
 		if (!Candidate || Candidate == ControlledPawn) continue;
 		if (Candidate->IsPendingKillPending()) continue;
 		

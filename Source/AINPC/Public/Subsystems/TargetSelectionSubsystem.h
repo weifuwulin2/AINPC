@@ -117,6 +117,8 @@ public:
 	void NotifyTargetDied(AActor* DeadTarget);
 
 private:
+	friend class FAINPCDecisionTest;
+	friend class FAINPCCombatTest;
 	/** Rule-based scoring for quick target selection */
 	AActor* SelectTargetByScoring(
 		AAIController* Controller,
@@ -167,12 +169,12 @@ private:
 	/** Cache key for target selection results (immutable lookup key) */
 	struct FTargetCacheKey
 	{
-		AAIController* Controller;
+		TWeakObjectPtr<AAIController> Controller;
 		ETargetSelectionContext Context;
 
 		bool operator==(const FTargetCacheKey& Other) const
 		{
-			return Controller == Other.Controller && Context == Other.Context;
+			return Controller.HasSameIndexAndSerialNumber(Other.Controller) && Context == Other.Context;
 		}
 
 		friend uint32 GetTypeHash(const FTargetCacheKey& Key)
@@ -185,6 +187,7 @@ private:
 	struct FTargetCacheEntry
 	{
 		TWeakObjectPtr<AActor> Target;
+		TWeakObjectPtr<APawn> Pawn;
 		float CachedTime = 0.0f;
 	};
 

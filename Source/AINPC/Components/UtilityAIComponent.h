@@ -57,8 +57,13 @@ public:
     // 显式设置职业（修复初始化顺序问题）
     UFUNCTION(BlueprintCallable, Category = "AI Config")
     void SetProfession(FName NewProfessionID);
+    void StopCurrentAction();
 
 private:
+	friend class FAINPCDecisionTest;
+	friend class FAINPCCombatTest;
+	friend class FAINPCLODTest;
+	bool IsDecisionDue(double DistanceSq, double Now);
 	// 内部函数：加载表格
 	void LoadActionsFromTable();
 	// 内部函数：选择最佳动作
@@ -82,4 +87,5 @@ private:
 	// 上次状态日志时间（每个实例独立）
 	// Last status log time (per-instance)
 	float LastStatusLogTime = 0.0f;
+    double NextDecisionTime = 0.0;
 };

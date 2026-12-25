@@ -26,4 +26,6 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Dialogue")
 	void SubmitMessage(const FString& Message);
+protected:
+	virtual FReply NativeOnPreviewKeyDown(const FGeometry& InGeometry, const FKeyEvent& InKeyEvent) override;
 };

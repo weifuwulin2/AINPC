@@ -45,23 +45,27 @@ struct AINPC_API FSocialBond
 {
     GENERATED_BODY()
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Social Bond")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, SaveGame, Category = "Social Bond")
     ESocialBondType Type = ESocialBondType::None;
 
+    // Older designer-authored bonds without a numeric attitude use the type mapping.
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, SaveGame, Category = "Social Bond")
+    float Attitude = -1.f;
+
     /** 0-10 scale of how prominent this relationship is in memory. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Social Bond")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, SaveGame, Category = "Social Bond")
     int32 BondSalience = 0;
 
     /** Memory IDs pinned as relationship-defining moments. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Social Bond")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, SaveGame, Category = "Social Bond")
     TArray<FGuid> FoundationalMemories;
 
     /** Natural language summary injected into cognition context. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Social Bond")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, SaveGame, Category = "Social Bond")
     FString RelationshipSummary;
 
     /** Last interaction/reflection time in world seconds. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Social Bond")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, SaveGame, Category = "Social Bond")
     float LastInteractionTime = 0.0f;
 };
 
@@ -175,6 +179,9 @@ struct AINPC_API FMemoryItem
 	// 解决状态标记 - 表示该事件已被处理
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Memory")
 	bool bIsResolved = false;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Memory")
+	bool bIsReflection = false;
 	
 	// ✅ Phase 4 P1: Game time for precise decay calculation
 	// 游戏时间戳（秒）- 用于精确衰减计算

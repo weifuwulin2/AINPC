@@ -1,4 +1,7 @@
 #include "CognitionComponent.h"
+#include "Engine/Engine.h"
+#include "Base/UtilityActionBase.h"
+#include "UtilityAI/UNPCMentalState.h"
 #include "AINPC.h"
 #include "FactionReputationComponent.h"
 #include "SensoryComponent.h"
@@ -56,31 +59,7 @@ void UCognitionComponent::BeginPlay()
 	}
 
 	// 1. 初始化 LLM 服务对象
-	LLMService = NewObject<ULLMCommunicator>(this);
-
-	// 2. 读取配置 (逻辑从 Controller 移到了这里)
-	FString ConfigApiKey;
-	FString ConfigApiUrl;
-
-	GConfig->GetString(TEXT("LLM.Settings"), TEXT("ApiKey"), ConfigApiKey, GGameIni);
-	GConfig->GetString(TEXT("LLM.Settings"), TEXT("ApiUrl"), ConfigApiUrl, GGameIni);
-
-	// 安全检查
-	if (ConfigApiKey.IsEmpty())
-	{
-		AINPC_LOG_ERROR("FATAL: API Key not found in DefaultGame.ini!");
-		return;
-	}
-
-	if (ConfigApiUrl.IsEmpty())
-	{
-		ConfigApiUrl = TEXT("https://api.deepseek.com/chat/completions");
-	}
-
-	// 3. 初始化 Service
-	LLMService->Init(ConfigApiKey, ConfigApiUrl);
-    
-	AINPC_LOG(Log, "Brain Initialized via Config.");
+	LLMService = ULLMCommunicator::CreateConfigured(this);
 
 	// 4. 初始化语义映射器 / Initialize Sentiment Mapper
 	SentimentMapper = NewObject<USentimentMapper>(this);
@@ -123,22 +102,33 @@ void UCognitionComponent::BeginPlay()
 	AINPC_LOG(Log, "Interpolator initialized with custom speeds");
 }
 
-void UCognitionComponent::BeginDestroy()
+void UCognitionComponent::ResetPendingRequests()
 {
-	// ✅ P3 Fix: Clean up timers explicitly
-	if (UWorld* World = GetWorld())
+	++LatestSequence;
+	++RequestGeneration;
+	DreamSnapshot.Reset();
+	NextDreamTime = 0.;
+	LastSpeaker.Reset();
+	SpeechRecipient.Reset();
+	ConversationUntil = 0.;
+	ConversationPriority = 0;
+	LastLLMRequestTime = -999.f;
+	PendingStimulusBuffer.Reset();
+	PendingTargetRequests.Reset();
+	LastTargetRequestTimes.Reset();
+	CachedTargetSuggestions.Reset();
+	if (GetWorld())
 	{
-		if (RetryStimulusTimerHandle.IsValid())
-		{
-			World->GetTimerManager().ClearTimer(RetryStimulusTimerHandle);
-		}
-		if (PendingStimulusFlushTimer.IsValid())
-		{
-			World->GetTimerManager().ClearTimer(PendingStimulusFlushTimer);
-		}
+		GetWorld()->GetTimerManager().ClearTimer(RetryStimulusTimerHandle);
+		GetWorld()->GetTimerManager().ClearTimer(PendingStimulusFlushTimer);
 	}
-	
-	Super::BeginDestroy();
+}
+
+void UCognitionComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	ResetPendingRequests();
+	if (MemoryComp) MemoryComp->OnDreamingNeeded.RemoveDynamic(this, &UCognitionComponent::StartDreaming);
+	Super::EndPlay(EndPlayReason);
 }
 
 void UCognitionComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
@@ -172,19 +162,43 @@ void UCognitionComponent::SetLOD(EContextLOD NewLOD)
 
 void UCognitionComponent::ProcessStimulus(FString SituationDescription, bool bForceImmediate, float Priority)
 {
-	// 🔍 DEBUG TRACE: Force Visibility with LogTemp Error
-	UE_LOG(LogTemp, Error, TEXT("🔍 [Cognition] ProcessStimulus Called! Input Len: %d | Data: %.20s"), 
-		SituationDescription.Len(), *SituationDescription);
+	const auto* AI = Cast<AAIController>(GetOwner());
+	ProcessPending({MoveTemp(SituationDescription), Priority, bForceImmediate, AI ? AI->GetFocusActor() : nullptr, false});
+}
 
-	// 1. Amygdala Hijack
+void UCognitionComponent::ProcessSpeech(AActor* Speaker, const FString& Description, float Priority)
+{
+	if (!IsValid(Speaker) || !GetWorld()) return;
+	LastSpeaker = Speaker;
+	LastSpeakerTime = GetWorld()->GetTimeSeconds();
+	ProcessPending({Description, Priority, false, Speaker, true});
+}
+
+void UCognitionComponent::StartConversation(AActor* Listener, const FString& Description)
+{
+	if (!IsValid(Listener) || !GetWorld()) return;
+	ProcessPending({Description, 1.0f, true, Listener, false, true});
+}
+
+void UCognitionComponent::ProcessPending(const FPendingCognitionStimulus& Stimulus)
+{
+	if (Stimulus.Recipient.IsStale() || !GetWorld()) return;
+	const FString& SituationDescription = Stimulus.Description;
+	const bool bForceImmediate = Stimulus.bForceImmediate;
+	const float Priority = Stimulus.Priority;
+	const auto* Speaker = Cast<APawn>(Stimulus.Recipient.Get());
+	const bool bPlayerLine = Stimulus.bDirectSpeech && Speaker && Speaker->IsPlayerControlled();
+	const int32 Rank = bPlayerLine ? 3 : Stimulus.bDirectSpeech ? 2 : Stimulus.bConversation ? 1 : 0;
+	// Ambient decisions must not overwrite an outstanding answer to the player.
+	if (GetWorld()->GetTimeSeconds() < ConversationUntil && Rank <= ConversationPriority &&
+		!bPlayerLine && !(bForceImmediate && !Stimulus.bConversation)) return;
 	if (CheckAmygdalaHijack(SituationDescription)) {
+		ConversationUntil = 0.;
+		++LatestSequence;
 		UE_LOG(LogTemp, Warning, TEXT("[Cognition] Exiting due to Amygdala Hijack."));
 		return;
 	}
-	if (!bEnableReasoning) {
-		UE_LOG(LogTemp, Warning, TEXT("[Cognition] Exiting due to Reasoning Disabled."));
-		return;
-	}
+	if (!bEnableReasoning || !LLMService) return;
 
 	// 2. Memory Retrieval (No return here)
 	// ... (Code omitted for brevity, assuming standard execution) ...
@@ -204,24 +218,21 @@ void UCognitionComponent::ProcessStimulus(FString SituationDescription, bool bFo
 				RoleDesc = PersComp->Personality.RoleDescription.IsEmpty() ? RoleDesc : PersComp->Personality.RoleDescription;
 			}
 		}
-		if (UNPCDefinitionComponent* DefComp = GetOwner()->FindComponentByClass<UNPCDefinitionComponent>())
-			if (!DefComp->FactionID.IsNone()) FactionStr = DefComp->FactionID.ToString();
+		if (APawn* Pawn = AICon->GetPawn()) FactionStr = UFactionReputationComponent::GetFactionID(Pawn).ToString();
 	}
 
 	UE_LOG(LogTemp, Warning, TEXT("[Cognition] IDs Extracted - Personality: %s, Faction: %s"), *PersonalityIDStr, *FactionStr);
 
 	// 4. Data Readiness Check
-	if (!IsDataReady(PersonalityIDStr, FactionStr, SituationDescription)) {
-		UE_LOG(LogTemp, Error, TEXT("[Cognition] ❌ Exiting: Data Not Ready."));
+	if (!IsDataReady(PersonalityIDStr, FactionStr, Stimulus)) {
+		UE_LOG(LogTemp, Verbose, TEXT("[Cognition] Waiting for identity."));
 		return;
 	}
 
 	// 5. Rate Limiting with Priority Buffer
 	// During cooldown, buffer only the highest-priority stimulus; flush when cooldown expires.
 	float CurrentTime = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0f;
-	bool bIsPlayerSpeech = SituationDescription.Contains(TEXT("said to you"));
-
-	// Compute effective priority: use passed-in Priority as base, boost by keyword heuristic
+	const bool bIsPlayerSpeech = Stimulus.bDirectSpeech;
 	float EffectivePriority = Priority;
 	if (SituationDescription.Contains(TEXT("HOSTILE")) || SituationDescription.Contains(TEXT("DANGER")))
 		EffectivePriority = FMath::Max(EffectivePriority, 0.8f);
@@ -240,7 +251,8 @@ void UCognitionComponent::ProcessStimulus(FString SituationDescription, bool bFo
 		// Rate limited: buffer highest-priority stimulus
 		if (!PendingStimulusBuffer.IsSet() || EffectivePriority > PendingStimulusBuffer.GetValue().Priority)
 		{
-			PendingStimulusBuffer.Emplace(FPendingCognitionStimulus{SituationDescription, EffectivePriority, bForceImmediate});
+			PendingStimulusBuffer.Emplace(Stimulus);
+			PendingStimulusBuffer->Priority = EffectivePriority;
 			UE_LOG(LogTemp, Warning, TEXT("[Cognition] Buffered stimulus (Priority=%.2f): %.40s..."), EffectivePriority, *SituationDescription);
 		}
 		else
@@ -258,6 +270,9 @@ void UCognitionComponent::ProcessStimulus(FString SituationDescription, bool bFo
 		return;
 	}
 	LastLLMRequestTime = CurrentTime;
+	// A fresh request supersedes lower-priority work waiting on a timer.
+	if (PendingStimulusBuffer.IsSet() && PendingStimulusBuffer->Priority <= EffectivePriority)
+		PendingStimulusBuffer.Reset();
 
 	// 6. Build Prompt Blocks (token-optimized)
 	// Full detail only for high-priority or player speech; simplified for routine stimuli
@@ -293,10 +308,18 @@ void UCognitionComponent::ProcessStimulus(FString SituationDescription, bool bFo
 	}
 
 	// Inject current social relationship summary (focus target first)
+	AAIController* Sender = Cast<AAIController>(GetOwner());
+	if (!Sender || !IsValid(Sender->GetPawn()) || Sender->GetPawn()->ActorHasTag("Dead")) return;
+	AActor* Recipient = Stimulus.Recipient.Get();
+	if (!IsValid(Recipient) || Recipient == Sender->GetPawn()) Recipient = nullptr;
+	FReplyContext Request{++LatestSequence, Sender->GetPawn(), Recipient,
+		Recipient ? AINPCHelpers::GetSmartActorName(Recipient) : FString(), CurrentTime + 20.0, Stimulus.bConversation, Stimulus.bDirectSpeech};
+	ConversationUntil = Rank ? Request.Expiration : 0.;
+	ConversationPriority = Rank;
 	FString RelationshipContext;
 	if (AAIController* AICon = Cast<AAIController>(GetOwner()))
 	{
-		if (AActor* FocusTarget = AICon->GetFocusActor())
+		if (AActor* FocusTarget = Recipient)
 		{
 			UFactionReputationComponent* FactionComp = nullptr;
 			if (APawn* ControlledPawn = AICon->GetPawn())
@@ -332,11 +355,30 @@ void UCognitionComponent::ProcessStimulus(FString SituationDescription, bool bFo
 		"%s\n" // 4. Volatile
 	), *IdentityBlock, *WorldviewBlock, *ContextBlock, *VolatileBlock);
 
-	AINPC_LOG(Warning, TEXT("━━━━━━━━━━ [Cognition] LLM REQUEST ━━━━━━━━━━"));
-	AINPC_LOG(Warning, TEXT("%s"), *Prompt);
-	AINPC_LOG(Warning, TEXT("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"));
+	if (auto* Resident = Cast<AUtilityAIController>(GetOwner()); Resident && Resident->bEvaluateResidentNeeds && Resident->MentalState)
+	{
+		FString ActionName = TEXT("unassigned");
+		if (auto* UtilityComp = Resident->FindComponentByClass<UUtilityAIComponent>(); UtilityComp && UtilityComp->CurrentAction)
+		{
+			ActionName = UtilityComp->CurrentAction->ActionName;
+		}
+		Prompt += FString::Printf(TEXT(
+			"\nCurrent self-state: emotion %s, hunger %.2f, fatigue %.2f, loneliness %.2f, current work %s. "
+			"Take these into account in feeling, voice, and decisions. The current work matters more than backstory. "
+			"Do not restate these labels verbatim and do not invent events."),
+			*StaticEnum<EEmotionState>()->GetNameStringByValue(static_cast<int64>(Resident->CurrentEmotion)),
+			Resident->MentalState->Hunger,
+			Resident->MentalState->Fatigue,
+			Resident->MentalState->Loneliness,
+			*ActionName);
+	}
 
-	LLMService->SendRoleplayRequest(Prompt, FOnLLMResponse::CreateUObject(this, &UCognitionComponent::OnLLMReply));
+	Prompt += Recipient
+		? FString::Printf(TEXT("\nOnly allowed social_impact.target (copy exactly): %s"), *Request.RecipientName)
+		: TEXT("\nNo individual recipient. Set social_impact.verb to None.");
+	if (Rank)
+		Prompt += TEXT("\nSpeak to the current speaker or intended listener in character. Speech must be nonempty, concise and in Chinese. Keep JSON field names unchanged.");
+	LLMService->SendRoleplayRequest(Prompt, FOnLLMResponse::CreateUObject(this, &UCognitionComponent::OnLLMReply, Request));
 }
 
 // Verb string → GameplayTag lookup table (initialized once)
@@ -352,7 +394,7 @@ static const TMap<FString, FGameplayTag>& GetSocialVerbTagMap()
 	return Map;
 }
 
-void UCognitionComponent::PublishSocialImpactEvent(const FSocialImpact& Impact)
+void UCognitionComponent::PublishSocialImpactEvent(const FSocialImpact& Impact, const FReplyContext& Request)
 {
 	if (Impact.IsNone()) return;
 
@@ -363,8 +405,11 @@ void UCognitionComponent::PublishSocialImpactEvent(const FSocialImpact& Impact)
 	if (!AICon) return;
 
 	APawn* SelfPawn = AICon->GetPawn();
-	AActor* TargetActor = AICon->GetFocusActor();
-	if (!SelfPawn || !TargetActor) return;
+	AActor* TargetActor = Request.Recipient.Get();
+	if (!SelfPawn || SelfPawn != Request.Pawn.Get() || !TargetActor || TargetActor == SelfPawn ||
+		TargetActor->ActorHasTag("Dead") || TargetActor->ActorHasTag("Status.Dead") ||
+		!Impact.Target.TrimStartAndEnd().Equals(Request.RecipientName, ESearchCase::IgnoreCase) ||
+		!FMath::IsFinite(Impact.Magnitude) || Impact.Magnitude <= 0.f) return;
 
 	FSemanticEvent SocialEvent;
 	SocialEvent.Instigator = SelfPawn;
@@ -386,59 +431,76 @@ void UCognitionComponent::PublishSocialImpactEvent(const FSocialImpact& Impact)
 	}
 }
 
-void UCognitionComponent::OnLLMReply(bool bSuccess, const FMentalState& NewState)
+void UCognitionComponent::OnLLMReply(bool bSuccess, const FMentalState& NewState, FReplyContext Request)
 {
-	if (bSuccess)
+	auto* Sender = Cast<AAIController>(GetOwner());
+	APawn* Pawn = Request.Pawn.Get();
+	if (Request.Sequence == LatestSequence) ConversationUntil = 0.;
+	if (Request.Sequence == LatestSequence && Request.bDirectSpeech && (!bSuccess || NewState.Speech.TrimStartAndEnd().IsEmpty()))
 	{
-		// ✅ Log complete LLM response
-		AINPC_LOG(Warning, TEXT("━━━━━━━━━━ [Cognition] 📥 LLM RESPONSE ━━━━━━━━━━"));
-		AINPC_LOG(Warning, TEXT("  🗣️ Speech: \"%s\""), NewState.Speech.IsEmpty() ? TEXT("(none)") : *NewState.Speech);
-		AINPC_LOG(Warning, TEXT("  🎭 Emotion: %s"), NewState.Emotion.IsEmpty() ? TEXT("Neutral") : *NewState.Emotion);
-		AINPC_LOG(Warning, TEXT("  🎯 Intention: %s"), NewState.Intention.IsEmpty() ? TEXT("(none)") : *NewState.Intention);
-		AINPC_LOG(Warning, TEXT("  📊 Threat: %.2f | Indignity: %.2f | Loneliness: %.2f | Boredom: %.2f"),
-			NewState.Perceived_Threat, NewState.Indignity, NewState.Loneliness, NewState.Boredom);
-		AINPC_LOG(Warning, TEXT("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"));
+		const APawn* Listener = Cast<APawn>(Request.Recipient.Get());
+		if (Listener && Listener->IsPlayerControlled() && GEngine)
+			GEngine->AddOnScreenDebugMessage(-1, 4.f, FColor::Orange, TEXT("对方暂时没有回应，请稍后重试。"));
+	}
+	if (!bSuccess || !bEnableReasoning || Request.Sequence != LatestSequence || !GetWorld() ||
+		GetWorld()->GetTimeSeconds() > Request.Expiration || !Sender || !Pawn || Sender->GetPawn() != Pawn ||
+		Pawn->ActorHasTag("Dead") || Pawn->ActorHasTag("Status.Dead") ||
+		(!Request.RecipientName.IsEmpty() && !Request.Recipient.IsValid())) return;
 
-		if (Interpolator)
+	++LatestSequence; // Consume once, before notifying listeners.
+	if (Interpolator)
+	{
+		#define SET_TARGET_VALUE(Name, DefaultValue, DisplayName, Description) \
+			Interpolator->SetTargetValue(TEXT(#Name), NewState.Name);
+		MENTAL_STATE_FIELDS(SET_TARGET_VALUE)
+		#undef SET_TARGET_VALUE
+	}
+	SpeechRecipient = Request.Recipient;
+	PublishSocialImpactEvent(NewState.SocialImpact, Request);
+	OnMentalStateChanged.Broadcast(NewState);
+	DeliverConversation(NewState, Request);
+	if (auto* Utility = Sender->FindComponentByClass<UUtilityAIComponent>()) Utility->RequestDebugLog();
+}
+
+void UCognitionComponent::DeliverConversation(const FMentalState& NewState, const FReplyContext& Request)
+{
+	UWorld* World = GetWorld();
+	APawn* Speaker = Request.Pawn.Get();
+	APawn* RecipientPawn = Cast<APawn>(Request.Recipient.Get());
+	const FString& Line = NewState.Speech;
+	if (!World || !Speaker || !RecipientPawn || (!Request.bConversation && !Request.bDirectSpeech)) return;
+	if (RecipientPawn == Speaker || RecipientPawn->ActorHasTag("Dead") || RecipientPawn->ActorHasTag("Status.Dead")) return;
+	if (Line.TrimStartAndEnd().IsEmpty()) return;
+	const FVector MyLoc = Speaker->GetPawnViewLocation();
+	if (FVector::Dist(MyLoc, RecipientPawn->GetPawnViewLocation()) > 450.f) return;
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(AINPCConversation), true);
+	Params.AddIgnoredActor(Speaker);
+	Params.AddIgnoredActor(RecipientPawn);
+	if (RecipientPawn->IsPlayerControlled()) return;
+	if (World->LineTraceTestByChannel(MyLoc, RecipientPawn->GetPawnViewLocation(), ECC_Visibility, Params)) return;
+	UE_LOG(LogTemp, Display, TEXT("DeliverConversation: %s -> %s (%s)"), *AINPCHelpers::GetSmartActorName(Speaker), *AINPCHelpers::GetSmartActorName(RecipientPawn), Request.bConversation ? TEXT("TalkTo") : TEXT("DirectSpeech"));
+	if (Request.bConversation)
+	{
+		if (AUtilityAIController* TargetController = Cast<AUtilityAIController>(RecipientPawn->GetController()))
+			TargetController->ReceiveSpeech(Speaker, Line);
+		UE_LOG(LogTemp, Display, TEXT("DeliverConversation: TalkTo delivered to %s"), *AINPCHelpers::GetSmartActorName(RecipientPawn));
+	}
+	else if (Request.bDirectSpeech)
+	{
+		if (AUtilityAIController* TargetController = Cast<AUtilityAIController>(RecipientPawn->GetController()))
 		{
-			// 使用宏自动为所有字段设置目标值
-			// Use macro to automatically set target values for all fields
-			#define SET_TARGET_VALUE(Name, DefaultValue, DisplayName, Description) \
-				Interpolator->SetTargetValue(TEXT(#Name), NewState.Name);
-			
-			MENTAL_STATE_FIELDS(SET_TARGET_VALUE)
-			
-			#undef SET_TARGET_VALUE
-			
-			// 注意：实际的 MentalState 更新在 TickComponent 中通过插值完成
-			// Note: Actual MentalState update happens in TickComponent via interpolation
-			
-			// 仍然广播事件，但现在是"目标值已设置"的通知
-			// Still broadcast event, but now it's a "target values set" notification
-			OnMentalStateChanged.Broadcast(NewState);
-
-			// Publish social impact event to EventBus (drives ReputationReactionSubsystem)
-			PublishSocialImpactEvent(NewState.SocialImpact);
-
-			// ✅ 触发 Utility AI 的详细日志
-			// Trigger detailed Utility AI logging
-			if (AAIController* AIController = Cast<AAIController>(GetOwner()))
+			if (UMemoryComponent* RecipientMemory = TargetController->FindComponentByClass<UMemoryComponent>())
 			{
-				if (UUtilityAIComponent* UtilityComp = AIController->FindComponentByClass<UUtilityAIComponent>())
-				{
-					UtilityComp->RequestDebugLog();
-				}
+				FSemanticEvent Event;
+				Event.Verb = AINPCTags::Social_Chat;
+				Event.Instigator = Speaker;
+				Event.Target = RecipientPawn;
+				Event.Content = AINPCHelpers::GetSmartActorName(Speaker) + TEXT(" replied: ") + Line;
+				Event.Magnitude = 1.f;
+				RecipientMemory->CommitEvent(Event);
+				UE_LOG(LogTemp, Display, TEXT("DeliverConversation: answer recorded in %s memory"), *AINPCHelpers::GetSmartActorName(RecipientPawn));
 			}
 		}
-		else
-		{
-			AINPC_LOG_WARNING("Interpolator not initialized! Broadcasting directly.");
-			OnMentalStateChanged.Broadcast(NewState);
-		}
-	}
-	else
-	{
-		AINPC_LOG_ERROR("Failed to process thought.");
 	}
 }
 
@@ -448,7 +510,7 @@ void UCognitionComponent::FlushPendingStimulus()
 	{
 		FPendingCognitionStimulus Stimulus = PendingStimulusBuffer.GetValue();
 		PendingStimulusBuffer.Reset();
-		ProcessStimulus(Stimulus.Description, Stimulus.bForceImmediate, Stimulus.Priority);
+		ProcessPending(Stimulus);
 	}
 }
 
@@ -456,10 +518,11 @@ void UCognitionComponent::FlushPendingStimulus()
 
 void UCognitionComponent::StartDreaming()
 {
-	if (!MemoryComp || !LLMService) return;
+	if (!bEnableReasoning || !MemoryComp || !LLMService || !GetWorld() ||
+		!DreamSnapshot.IsEmpty() || GetWorld()->GetTimeSeconds() < NextDreamTime) return;
 
 	// 1. Get top memories by importance (token-efficient, skip low-value noise)
-	FString DailyLogs = MemoryComp->GetTopMemoriesAsString(15);
+	FString DailyLogs = MemoryComp->BuildSnapshot(DreamSnapshot);
 	if (DailyLogs.IsEmpty()) return;
 
 	// 2. Functional request: deterministic analysis, capped output
@@ -476,41 +539,32 @@ void UCognitionComponent::StartDreaming()
 	LLMService->SendFunctionalRequest(
 		SystemPrompt,
 		UserPrompt,
-		FOnLLMResponseRaw::CreateUObject(this, &UCognitionComponent::OnDreamingAnalysisComplete),
+		FOnLLMResponseRaw::CreateUObject(this, &UCognitionComponent::OnDreamingAnalysisComplete, RequestGeneration),
 		0.3f,   // Low temperature for deterministic analysis
 		false,  // No JSON mode (output is JSON array, not object)
 		256     // Cap output tokens
 	);
 }
 
-void UCognitionComponent::OnDreamingAnalysisComplete(bool bSuccess, const FString& RawResponse)
+void UCognitionComponent::OnDreamingAnalysisComplete(bool bSuccess, const FString& RawResponse, uint64 Generation)
 {
-	if (!bSuccess) return;
-
-	// 4. 解析 JSON 数组
-	// RawResponse 应该是 ["Insight 1", "Insight 2"]
+	if (Generation != RequestGeneration || !GetWorld()) return;
+	TSet<FGuid> Snapshot = MoveTemp(DreamSnapshot);
+	DreamSnapshot.Reset();
+	NextDreamTime = GetWorld()->GetTimeSeconds() + 10.0;
+	if (!bSuccess || !MemoryComp) return;
 	TArray<TSharedPtr<FJsonValue>> JsonArray;
-	TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(RawResponse);
-
-	TArray<FString> ExtractedInsights;
-    
-	if (FJsonSerializer::Deserialize(Reader, JsonArray))
+	auto Reader = TJsonReaderFactory<>::Create(RawResponse);
+	if (!FJsonSerializer::Deserialize(Reader, JsonArray) || JsonArray.Num() != 3) return;
+	TArray<FString> Insights;
+	for (const auto& Value : JsonArray)
 	{
-		for (auto Value : JsonArray)
-		{
-			ExtractedInsights.Add(Value->AsString());
-		}
+		if (!Value.IsValid() || Value->Type != EJson::String) return;
+		const FString Insight = Value->AsString().TrimStartAndEnd();
+		if (Insight.IsEmpty() || Insight.Len() > 512) return;
+		Insights.Add(Insight);
 	}
-
-	// 5. 存入长期记忆
-	if (MemoryComp && ExtractedInsights.Num() > 0)
-	{
-		MemoryComp->ConsolidateMemories(ExtractedInsights);
-		
-		// ✅ Clear short-term memories after consolidation
-		MemoryComp->ClearShortTermMemories();
-		AINPC_LOG(Log, "Dream cycle complete: %d insights consolidated", ExtractedInsights.Num());
-	}
+	MemoryComp->ApplySnapshot(Snapshot, Insights);
 }
 
 void UCognitionComponent::ReportDecisionContext(const FString& WinnerName, const FString& RunnerUpName, float ConflictLevel)
@@ -542,16 +596,6 @@ bool UCognitionComponent::CheckAmygdalaHijack(const FString& SituationDescriptio
 	if (!Interpolator) return false;
 
 	// Get SensoryComponent from owner
-	USensoryComponent* SensoryComp = nullptr;
-	if (AAIController* AICon = Cast<AAIController>(GetOwner()))
-	{
-		if (APawn* ControlledPawn = AICon->GetPawn())
-		{
-			SensoryComp = ControlledPawn->FindComponentByClass<USensoryComponent>();
-		}
-	}
-
-	if (!SensoryComp) return false;
 
 	// Check if any recently perceived actors are hostile
 	// Access private member via reflection workaround is complex, but we can use a simpler approach:
@@ -621,7 +665,7 @@ bool UCognitionComponent::CheckAmygdalaHijack(const FString& SituationDescriptio
 	return false;
 }
 
-bool UCognitionComponent::IsDataReady(const FString& PersonalityID, const FString& FactionStr, const FString& SituationDescription)
+bool UCognitionComponent::IsDataReady(const FString& PersonalityID, const FString& FactionStr, const FPendingCognitionStimulus& Stimulus)
 {
 	// A. Data Readiness Check
 	bool bPersonalityReady = !(PersonalityID == "None" || PersonalityID == "Default" || PersonalityID.IsEmpty());
@@ -638,21 +682,11 @@ bool UCognitionComponent::IsDataReady(const FString& PersonalityID, const FStrin
 		AINPC_LOG_WARNING("[Cognition] 🔄 Data not ready - PersonalityID: %s, Faction: %s. Scheduling retry...", *PersonalityID, *FactionStr);
 
 		// Buffer the stimulus for retry (reuses priority buffer struct for consistency)
-		PendingStimulusBuffer.Emplace(FPendingCognitionStimulus{SituationDescription, 0.5f, false});
+		if (!PendingStimulusBuffer.IsSet() || PendingStimulusBuffer->Priority <= Stimulus.Priority)
+			PendingStimulusBuffer.Emplace(Stimulus);
 		if (!GetWorld()->GetTimerManager().IsTimerActive(RetryStimulusTimerHandle))
-		{
-			TWeakObjectPtr<UCognitionComponent> WeakSelf(this);
-			GetWorld()->GetTimerManager().SetTimer(RetryStimulusTimerHandle, [WeakSelf]()
-			{
-				UCognitionComponent* Self = WeakSelf.Get();
-				if (Self && Self->PendingStimulusBuffer.IsSet())
-				{
-					FPendingCognitionStimulus Stimulus = Self->PendingStimulusBuffer.GetValue();
-					Self->PendingStimulusBuffer.Reset();
-					Self->ProcessStimulus(Stimulus.Description, Stimulus.bForceImmediate, Stimulus.Priority);
-				}
-			}, 0.5f, false);
-		}
+			GetWorld()->GetTimerManager().SetTimer(RetryStimulusTimerHandle, this,
+				&UCognitionComponent::FlushPendingStimulus, 0.5f, false);
 		return false;
 	}
 	
@@ -913,17 +947,15 @@ FString UCognitionComponent::SuggestTarget(const TArray<FString>& CandidateNames
 	if (CandidateNames.Num() == 0) return TEXT("");
 	if (!bEnableReasoning || !LLMService) return TEXT("");
 
-	// 1. Check if we have a cached suggestion
-	FString* CachedResult = CachedTargetSuggestions.Find(SelectionContext);
-	
-	// If pending, just return what we have (or empty if nothing yet)
-	if (PendingTargetRequests.Contains(SelectionContext))
-	{
+	// A rule-based fallback should not cause a new API request every AI tick.
+	if (CandidateNames.Num() == 1) return CandidateNames[0];
+	const FString* CachedResult = CachedTargetSuggestions.Find(SelectionContext);
+	if (CachedResult && !CandidateNames.Contains(*CachedResult)) CachedResult = nullptr;
+	const double Now = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0;
+	const double* Last = LastTargetRequestTimes.Find(SelectionContext);
+	if (PendingTargetRequests.Contains(SelectionContext) || (Last && Now - *Last < MinTargetRequestInterval))
 		return CachedResult ? *CachedResult : TEXT("");
-	}
-
-	// 2. Refresh logic: trusted TargetSelectionSubsystem to only call when cache expires
-	// Initiate new request
+	LastTargetRequestTimes.Add(SelectionContext, Now);
 	PendingTargetRequests.Add(SelectionContext);
 
 	// --- Build Prompts ---
@@ -983,11 +1015,11 @@ FString UCognitionComponent::SuggestTarget(const TArray<FString>& CandidateNames
 		SystemPrompt,
 		UserPrompt,
 		FOnLLMResponseRaw::CreateLambda(
-			[WeakSelf, SelectionContext](bool bSuccess, const FString& Response)
+			[WeakSelf, SelectionContext, Generation = RequestGeneration](bool bSuccess, const FString& Response)
 			{
 				if (UCognitionComponent* Self = WeakSelf.Get())
 				{
-					Self->OnTargetSuggestionReceived(bSuccess, Response, SelectionContext);
+					if (Generation == Self->RequestGeneration) Self->OnTargetSuggestionReceived(bSuccess, Response, SelectionContext);
 				}
 			}
 		),

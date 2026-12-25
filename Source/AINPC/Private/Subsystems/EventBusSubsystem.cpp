@@ -144,6 +144,7 @@ FGuid UEventBusSubsystem::Subscribe(
 	}
 
 	FEventSubscription NewSubscription;
+	NewSubscription.SubscriptionId = FGuid::NewGuid();
 	NewSubscription.Subscriber = Subscriber;
 	NewSubscription.FilterTags = FilterTags;
 	NewSubscription.MinPriority = MinPriority;
@@ -205,7 +206,9 @@ void UEventBusSubsystem::BroadcastDeathEvent(AActor* DeadActor, AActor* Killer)
 	}
 
 	FSemanticEvent Event;
-	Event.Instigator = Killer ? Killer : DeadActor;
+	Event.Instigator = Killer;
+	Event.Location = DeadActor->GetActorLocation();
+	Event.Timestamp = GetWorld()->GetTimeSeconds();
 	Event.Target = DeadActor;
 	Event.Verb = AINPCTags::Event_Death;
 	Event.Magnitude = 1.0f;
@@ -262,6 +265,8 @@ void UEventBusSubsystem::BroadcastDamageEvent(AActor* Attacker, AActor* Victim, 
 
 	FSemanticEvent Event;
 	Event.Instigator = Attacker;
+	Event.Location = Victim->GetActorLocation();
+	Event.Timestamp = GetWorld()->GetTimeSeconds();
 	Event.Target = Victim;
 	Event.Verb = AINPCTags::Event_Combat_Damage;
 	Event.Magnitude = FMath::Clamp(DamageAmount / 100.0f, 0.0f, 1.0f);

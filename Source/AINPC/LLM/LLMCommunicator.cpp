@@ -9,6 +9,24 @@
 #include "Policies/CondensedJsonPrintPolicy.h"
 #include "UtilityAI/SentimentMapping.h"
 
+ULLMCommunicator* ULLMCommunicator::CreateConfigured(UObject* Outer)
+{
+#if !UE_BUILD_SHIPPING || UE_SERVER
+    if (FParse::Param(FCommandLine::Get(), TEXT("NoAINPCLLM"))) return nullptr;
+    const FString Key = FPlatformMisc::GetEnvironmentVariable(TEXT("DEEPSEEK_API_KEY")).TrimStartAndEnd();
+    if (!Key.IsEmpty())
+    {
+        // Only the process supplying the secret may override the destination.
+        FString Url = FPlatformMisc::GetEnvironmentVariable(TEXT("AINPC_LLM_URL")).TrimStartAndEnd();
+        if (Url.IsEmpty()) Url = TEXT("https://api.deepseek.com/chat/completions");
+        ULLMCommunicator* Service = NewObject<ULLMCommunicator>(Outer);
+        Service->Init(Key, Url);
+        return Service;
+    }
+#endif
+    return nullptr;
+}
+
 void ULLMCommunicator::Init(const FString& InApiKey, const FString& InUrl)
 {
     ApiKey = InApiKey;
@@ -111,6 +129,7 @@ void ULLMCommunicator::SendHTTPRequest(
 {
     FHttpRequestRef Request = FHttpModule::Get().CreateRequest();
     Request->SetURL(ApiUrl);
+    Request->SetTimeout(20.0f);
     Request->SetVerb("POST");
     Request->SetHeader("Content-Type", "application/json");
 
@@ -128,35 +147,38 @@ void ULLMCommunicator::SendHTTPRequest(
 
     // Build JSON Payload
     TSharedPtr<FJsonObject> RootObject = MakeShareable(new FJsonObject());
-    RootObject->SetStringField("model", "deepseek-chat");
-    RootObject->SetNumberField("temperature", Temperature);
+    RootObject->SetStringField(TEXT("model"), TEXT("deepseek-flash"));
+    auto Thinking = MakeShared<FJsonObject>();
+    Thinking->SetStringField(TEXT("type"), TEXT("disabled"));
+    RootObject->SetObjectField(TEXT("thinking"), Thinking);
+    RootObject->SetNumberField(TEXT("temperature"), Temperature);
 
     if (MaxTokens > 0)
     {
-        RootObject->SetNumberField("max_tokens", MaxTokens);
+        RootObject->SetNumberField(TEXT("max_tokens"), MaxTokens);
     }
 
     if (bJsonMode)
     {
         TSharedPtr<FJsonObject> ResponseFormatObj = MakeShareable(new FJsonObject());
-        ResponseFormatObj->SetStringField("type", "json_object");
-        RootObject->SetObjectField("response_format", ResponseFormatObj);
+        ResponseFormatObj->SetStringField(TEXT("type"), TEXT("json_object"));
+        RootObject->SetObjectField(TEXT("response_format"), ResponseFormatObj);
     }
 
     // Messages Array
     TArray<TSharedPtr<FJsonValue>> MessagesArray;
 
     TSharedPtr<FJsonObject> SystemMsg = MakeShareable(new FJsonObject());
-    SystemMsg->SetStringField("role", "system");
-    SystemMsg->SetStringField("content", SystemPrompt);
+    SystemMsg->SetStringField(TEXT("role"), TEXT("system"));
+    SystemMsg->SetStringField(TEXT("content"), SystemPrompt);
     MessagesArray.Add(MakeShareable(new FJsonValueObject(SystemMsg)));
 
     TSharedPtr<FJsonObject> UserMsg = MakeShareable(new FJsonObject());
-    UserMsg->SetStringField("role", "user");
-    UserMsg->SetStringField("content", UserPrompt);
+    UserMsg->SetStringField(TEXT("role"), TEXT("user"));
+    UserMsg->SetStringField(TEXT("content"), UserPrompt);
     MessagesArray.Add(MakeShareable(new FJsonValueObject(UserMsg)));
 
-    RootObject->SetArrayField("messages", MessagesArray);
+    RootObject->SetArrayField(TEXT("messages"), MessagesArray);
 
     // Serialize
     FString RequestBody;
@@ -166,22 +188,16 @@ void ULLMCommunicator::SendHTTPRequest(
     Request->SetContentAsString(RequestBody);
 
     // Bind callback
-    Request->OnProcessRequestComplete().BindLambda(
-        [OnComplete](FHttpRequestPtr Req, FHttpResponsePtr Resp, bool bSuccess)
-        {
-            if (OnComplete)
-            {
-                OnComplete(Req, Resp, bSuccess);
-            }
-        }
-    );
-
-    LLM_LOG(Warning, "━━━━━━━━━━ LLM REQUEST (Temp=%.1f, JSON=%d, MaxTok=%d) ━━━━━━━━━━", Temperature, bJsonMode ? 1 : 0, MaxTokens);
-    LLM_LOG(Warning, "[SYSTEM PROMPT]\n%s", *SystemPrompt);
-    LLM_LOG(Warning, "[USER PROMPT]\n%s", *UserPrompt);
-    LLM_LOG(Warning, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-
-    Request->ProcessRequest();
+    // Both synchronous startup failure and async completion must release the caller exactly once.
+    auto Pending = MakeShared<decltype(OnComplete)>(MoveTemp(OnComplete));
+    auto CompleteOnce = [Pending](FHttpRequestPtr Req, FHttpResponsePtr Resp, bool bSuccess)
+    {
+        auto Callback = MoveTemp(*Pending);
+        *Pending = nullptr;
+        if (Callback) Callback(Req, Resp, bSuccess);
+    };
+    Request->OnProcessRequestComplete().BindLambda(CompleteOnce);
+    if (!Request->ProcessRequest()) CompleteOnce(Request, nullptr, false);
 }
 
 // ============================================================
@@ -199,7 +215,7 @@ bool ULLMCommunicator::ExtractContentFromResponse(FHttpResponsePtr Response, boo
     int32 ResponseCode = Response->GetResponseCode();
     if (ResponseCode != 200)
     {
-        LLM_LOG(Error, "API Error Code: %d | %s", ResponseCode, *Response->GetContentAsString());
+        LLM_LOG(Warning, "API error code: %d", ResponseCode);
         return false;
     }
 
@@ -219,21 +235,23 @@ bool ULLMCommunicator::ExtractContentFromResponse(FHttpResponsePtr Response, boo
         return false;
     }
 
-    TSharedPtr<FJsonObject> FirstChoice = (*ChoicesArray)[0]->AsObject();
+    const auto& FirstChoiceValue = (*ChoicesArray)[0];
+    if (!FirstChoiceValue.IsValid() || FirstChoiceValue->Type != EJson::Object) return false;
+    TSharedPtr<FJsonObject> FirstChoice = FirstChoiceValue->AsObject();
     if (!FirstChoice.IsValid())
     {
         LLM_LOG(Error, "choices[0] is not a valid JSON object.");
         return false;
     }
 
-    TSharedPtr<FJsonObject> MessageObj = FirstChoice->GetObjectField(TEXT("message"));
-    if (!MessageObj.IsValid())
+    const TSharedPtr<FJsonObject>* MessageObj = nullptr;
+    if (!FirstChoice->TryGetObjectField(TEXT("message"), MessageObj) || !MessageObj || !MessageObj->IsValid())
     {
         LLM_LOG(Error, "'message' field missing in choices[0].");
         return false;
     }
 
-    if (!MessageObj->TryGetStringField(TEXT("content"), OutContent))
+    if (!(*MessageObj)->TryGetStringField(TEXT("content"), OutContent))
     {
         LLM_LOG(Error, "'content' field missing in message object.");
         return false;
@@ -242,9 +260,6 @@ bool ULLMCommunicator::ExtractContentFromResponse(FHttpResponsePtr Response, boo
     // Cleanup Markdown
     OutContent = OutContent.Replace(TEXT("```json"), TEXT("")).Replace(TEXT("```"), TEXT("")).TrimStartAndEnd();
 
-    LLM_LOG(Warning, "━━━━━━━━━━ LLM RESPONSE ━━━━━━━━━━");
-    LLM_LOG(Warning, "[RAW OUTPUT]\n%s", *OutContent);
-    LLM_LOG(Warning, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
     return true;
 }
@@ -287,7 +302,7 @@ void ULLMCommunicator::SendRoleplayRequest(const FString& UserPrompt, FOnLLMResp
 
             if (!FJsonSerializer::Deserialize(InnerReader, InnerJsonObject) || !InnerJsonObject.IsValid())
             {
-                LLM_LOG(Error, "[Roleplay] Failed to parse inner JSON: %s", *Content);
+                LLM_LOG(Warning, "[Roleplay] Malformed response");
                 OnComplete.ExecuteIfBound(false, ResultState);
                 return;
             }
@@ -312,7 +327,7 @@ void ULLMCommunicator::SendRoleplayRequest(const FString& UserPrompt, FOnLLMResp
                     } \
                     else if (FieldValue.IsValid() && FieldValue->Type == EJson::Number) \
                     { \
-                        ResultState.Name = FieldValue->AsNumber(); \
+                        ResultState.Name = static_cast<float>(FMath::Clamp(FieldValue->AsNumber(), 0.0, 1.0)); \
                     } \
                     else \
                     { \
@@ -329,14 +344,11 @@ void ULLMCommunicator::SendRoleplayRequest(const FString& UserPrompt, FOnLLMResp
             #undef EXTRACT_FIELD
 
             // Extract string fields
-            ResultState.Emotion = InnerJsonObject->HasField(TEXT("Emotion"))
-                ? InnerJsonObject->GetStringField(TEXT("Emotion")) : TEXT("Neutral");
-
-            ResultState.Intention = InnerJsonObject->HasField(TEXT("Intention"))
-                ? InnerJsonObject->GetStringField(TEXT("Intention")) : TEXT("Idle");
-
-            ResultState.Speech = InnerJsonObject->HasField(TEXT("Speech"))
-                ? InnerJsonObject->GetStringField(TEXT("Speech")) : TEXT("");
+            if (!InnerJsonObject->TryGetStringField(TEXT("Emotion"), ResultState.Emotion))
+                ResultState.Emotion = TEXT("Neutral");
+            if (!InnerJsonObject->TryGetStringField(TEXT("Intention"), ResultState.Intention))
+                ResultState.Intention = TEXT("Idle");
+            InnerJsonObject->TryGetStringField(TEXT("Speech"), ResultState.Speech);
 
             // Extract social_impact (optional field — graceful degradation if absent)
             if (const TSharedPtr<FJsonObject>* SocialObj = nullptr;
@@ -356,8 +368,6 @@ void ULLMCommunicator::SendRoleplayRequest(const FString& UserPrompt, FOnLLMResp
                 }
             }
 
-            LLM_LOG(Warning, "[Roleplay] Parsed: Emotion=%s, Intention=%s, Speech=\"%s\", Threat=%.2f",
-                *ResultState.Emotion, *ResultState.Intention, *ResultState.Speech, ResultState.Perceived_Threat);
 
             OnComplete.ExecuteIfBound(true, ResultState);
         }

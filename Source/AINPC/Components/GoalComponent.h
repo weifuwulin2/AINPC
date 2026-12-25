@@ -19,6 +19,9 @@ class AINPC_API UGoalComponent : public UActorComponent
 
 public:	
 	UGoalComponent();
+	// Repeating daily schedule. Ties keep the first authored task.
+	static const FScheduleTask* ScheduleAt(const TArray<FScheduleTask>& Schedule, float Hour);
+	static FGameplayTag DirectiveForIntention(const FString& Intention);
 
 	virtual void BeginPlay() override;
 

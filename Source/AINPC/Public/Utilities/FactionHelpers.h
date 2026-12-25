@@ -83,6 +83,9 @@ namespace FactionHelpers
 	 */
 	AINPC_API bool AreActorsHostile(AActor* ActorA, AActor* ActorB);
 
+	/** Enforce current combat policy at impact, including mid-swing attitude changes. */
+	AINPC_API bool CanDamagePawn(AActor* Source, AActor* Target);
+
 	/**
 	 * Convert attitude value (0-100) to a human-readable semantic description for LLM context.
 	 * 将态度值转换为 LLM 可理解的语义描述。

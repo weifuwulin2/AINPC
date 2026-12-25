@@ -164,7 +164,7 @@ protected:
 	FTimerHandle DeathTimer;
 
 	/** Attack montage ended delegate */
-	FOnMontageEnded OnAttackMontageEnded;
+	uint32 AttackGeneration = 0;
 
 public:
 	/** Attack completed internal delegate to notify StateTree tasks */
@@ -186,7 +186,10 @@ public:
 	void DoAIChargedAttack();
 
 	/** Called from a delegate when the attack montage ends */
-	void AttackMontageEnded(UAnimMontage* Montage, bool bInterrupted);
+	void AttackMontageEnded(UAnimMontage* Montage, bool bInterrupted, uint32 Generation);
+	void CancelAIInteractionAttack();
+	bool IsAttacking() const { return bIsAttacking; }
+	float GetMeleeReach() const { return MeleeTraceDistance + MeleeTraceRadius; }
 
 public:
 

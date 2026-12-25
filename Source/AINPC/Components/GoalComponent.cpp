@@ -112,7 +112,7 @@ void UGoalComponent::BeginPlay()
 		ScheduleCheckTimerHandle,
 		this,
 		&UGoalComponent::CheckSchedule,
-		5.0f + RandomOffset,  // Every 5 seconds + offset
+		FMath::Max(.1f, ScheduleCheckInterval),  // Stagger the initial check only.
 		true,
 		RandomOffset
 	);
@@ -120,6 +120,9 @@ void UGoalComponent::BeginPlay()
 
 void UGoalComponent::InitializeProfession(FName NewProfessionID)
 {
+	// A changed or missing row must not leave yesterday's profession active.
+	if (ProfessionID != NewProfessionID || ProfessionTable || NewProfessionID.IsNone())
+		ProfessionConfig = FProfessionConfig{};
 	ProfessionID = NewProfessionID;
 	
 	if (ProfessionTable && !ProfessionID.IsNone())
@@ -137,9 +140,19 @@ void UGoalComponent::InitializeProfession(FName NewProfessionID)
 		}
 	}
 
-	// ✅ Note: No longer need these variables - using timers instead
+	CheckSchedule();
 }
 
+
+FGameplayTag UGoalComponent::DirectiveForIntention(const FString& Intention)
+{
+	const FString Token = Intention.TrimStartAndEnd().ToLower();
+	if (Token == TEXT("attack") || Token == TEXT("combat")) return AINPCTags::Directive_Combat;
+	if (Token == TEXT("flee") || Token == TEXT("survival")) return AINPCTags::Directive_Survival;
+	if (Token == TEXT("talk") || Token == TEXT("social") || Token == TEXT("interact")) return AINPCTags::Directive_Social;
+	if (Token == TEXT("work")) return AINPCTags::Directive_Work;
+	return FGameplayTag::EmptyTag;
+}
 
 void UGoalComponent::UpdateArbitration()
 {
@@ -223,34 +236,6 @@ void UGoalComponent::UpdateArbitration()
 		return;
 	}
 
-	// 1.5. ✅ COGNITION OVERRIDE (LLM Intention)
-	// If the Brain (LLM) has explicitly decided on an intention (via MentalState), respect it!
-	if (MentalState && !MentalState->Intention.IsEmpty())
-	{
-		FString IntentionStr = MentalState->Intention;
-		
-		// Skip Idle intention strings
-		if (!IntentionStr.Contains("Idle") && !IntentionStr.Contains("None"))
-		{
-			FGameplayTag MappedDirective = FGameplayTag::EmptyTag;
-
-			// String-based matching (robust against partial matches)
-			if (IntentionStr.Contains("Attack") || IntentionStr.Contains("Combat")) MappedDirective = AINPCTags::Directive_Combat;
-			else if (IntentionStr.Contains("Flee") || IntentionStr.Contains("Survival")) MappedDirective = AINPCTags::Directive_Survival;
-			else if (IntentionStr.Contains("Talk") || IntentionStr.Contains("Social") || IntentionStr.Contains("Interact")) MappedDirective = AINPCTags::Directive_Social;
-			else if (IntentionStr.Contains("Work")) MappedDirective = AINPCTags::Directive_Work;
-			
-			if (MappedDirective.IsValid())
-			{
-				SetDirective(MappedDirective);
-				SetLOD(EContextLOD::Standard);
-				return;
-			}
-		}
-	}
-
-	// 2. Social Layer
-	bool bSocialTriggered = false;
 	
 	// ✅ NARRATIVE SUPPRESSION: If in a scene, suppress social needs (unless overridden)
 	// 在剧情模式下，抑制社交需求，保持 NPC 专注于表演（Work/Idle）
@@ -270,6 +255,20 @@ void UGoalComponent::UpdateArbitration()
 		}
 	}
 
+	// 1.5. ✅ COGNITION OVERRIDE (LLM Intention)
+	if (MentalState && !bInNarrativeScene)
+	{
+		const FGameplayTag Requested = DirectiveForIntention(MentalState->Intention);
+		if (Requested.IsValid())
+		{
+			SetDirective(Requested);
+			SetLOD(EContextLOD::Standard);
+			return;
+		}
+	}
+
+	// 2. Social Layer
+	bool bSocialTriggered = false;
 	if (!bInNarrativeScene)
 	{
 		float SocialThreshold = UAINPCSettings::Get()->SocialLonelinessThreshold;
@@ -303,39 +302,67 @@ void UGoalComponent::UpdateArbitration()
 	SetLOD(EContextLOD::Standard);
 }
 
-void UGoalComponent::CheckSchedule()
+const FScheduleTask* UGoalComponent::ScheduleAt(const TArray<FScheduleTask>& Schedule, float Hour)
 {
-	if (!TimeManager) return;
-	
-	float CurrentHour = TimeManager->GetCurrentHour();
-	
-	// Find the task for current hour
-	// Simple linear search or finding the *latest start time before now*
-	
-	const FScheduleTask* CurrentTask = nullptr;
-	float BestStartTime = -1.0f;
+	if (!FMath::IsFinite(Hour)) return nullptr;
+	Hour = FMath::Fmod(Hour, 24.f);
+	if (Hour < 0.f) Hour += 24.f;
 
-	for (const FScheduleTask& Task : ProfessionConfig.Schedule)
+	const FScheduleTask* BestBefore = nullptr; // latest valid row with StartTime <= Hour
+	const FScheduleTask* BestAny    = nullptr; // latest valid row overall (previous-night fallback)
+	float BestBeforeTime = -1.0f;
+	float BestAnyTime    = -1.0f;
+
+	for (const FScheduleTask& Task : Schedule)
 	{
-		// Handle day wrap if needed? Assuming simple 0-24 sorted for now.
-		if (Task.StartTime <= CurrentHour && Task.StartTime > BestStartTime)
+		// Malformed filter: unsorted input, non-finite, out-of-range, or empty tags must not be selected.
+		if (!FMath::IsFinite(Task.StartTime) || Task.StartTime < 0.0f || Task.StartTime >= 24.0f)
 		{
-			BestStartTime = Task.StartTime;
-			CurrentTask = &Task;
+			continue;
+		}
+		if (!Task.IsValid())
+		{
+			continue;
+		}
+
+		if (Task.StartTime > BestAnyTime)
+		{
+			BestAnyTime = Task.StartTime;
+			BestAny = &Task;
+		}
+
+		// Exact inclusivity: StartTime == Hour belongs to this row.
+		if (Task.StartTime <= Hour && Task.StartTime > BestBeforeTime)
+		{
+			BestBeforeTime = Task.StartTime;
+			BestBefore = &Task;
 		}
 	}
 
-	// Default fallback if no task found
-	if (CurrentTask && CurrentTask->IsValid())
+	return BestBefore ? BestBefore : BestAny;
+}
+
+void UGoalComponent::CheckSchedule()
+{
+	if (!TimeManager) return;
+
+	const float CurrentHour = TimeManager->GetCurrentHour();
+
+	const FScheduleTask* CurrentTask = ScheduleAt(ProfessionConfig.Schedule, CurrentHour);
+
+	FGameplayTag NewDirective = AINPCTags::Directive_Idle;
+	FGameplayTag NewActivity  = FGameplayTag::EmptyTag;
+	if (CurrentTask)
 	{
-		CachedScheduleDirective = CurrentTask->TaskTag;
-		CachedScheduleActivity = CurrentTask->ActivityTag; // ✅ Cache Activity Tag
+		NewDirective = CurrentTask->TaskTag;
+		NewActivity  = CurrentTask->ActivityTag;
 	}
-	else
-	{
-		CachedScheduleDirective = AINPCTags::Directive_Idle;
-		CachedScheduleActivity = FGameplayTag::EmptyTag;
-	}
+
+	if (NewDirective == CachedScheduleDirective && NewActivity == CachedScheduleActivity) return;
+	CachedScheduleDirective = NewDirective;
+	CachedScheduleActivity = NewActivity;
+	// Re-evaluate through the normal survival, narrative and social priority rules.
+	UpdateArbitration();
 }
 
 void UGoalComponent::SetDirective(FGameplayTag NewDirective)

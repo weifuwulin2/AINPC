@@ -27,6 +27,13 @@ void USmartObjectComponent::BeginPlay()
 
 	// ✅ Initialize Slots from configured offsets
 	InitializeSlots();
+	if (auto* Root = GetOwner()->GetRootComponent())
+	{
+		Root->TransformUpdated.AddWeakLambda(this, [this](USceneComponent*, EUpdateTransformFlags, ETeleportType)
+		{
+			RefreshSlotTransforms();
+		});
+	}
 
 	// ✅ Auto-Register with SmartObjectManager
 	if (UWorld* World = GetWorld())
@@ -45,6 +52,8 @@ void USmartObjectComponent::BeginPlay()
 
 void USmartObjectComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	if (auto* Root = GetOwner() ? GetOwner()->GetRootComponent() : nullptr)
+		Root->TransformUpdated.RemoveAll(this);
 	// ✅ Auto-Unregister
 	if (UWorld* World = GetWorld())
 	{
@@ -67,43 +76,19 @@ void USmartObjectComponent::InitializeSlots()
 	AActor* Owner = GetOwner();
 	if (!Owner) return;
 
-	// Get Actor's ground-level Z (we'll use this for all slots to avoid underground issues)
-	const float ActorZ = Owner->GetActorLocation().Z;
+	Slots.SetNum(FMath::Max(1, SlotOffsets.Num()));
+	RefreshSlotTransforms();
+}
 
-	// Use configured SlotOffsets
-	if (SlotOffsets.Num() > 0)
+void USmartObjectComponent::RefreshSlotTransforms()
+{
+	const AActor* Owner = GetOwner();
+	if (!Owner) return;
+	for (int32 Index = 0; Index < Slots.Num(); ++Index)
 	{
-		for (int32 i = 0; i < SlotOffsets.Num(); ++i)
-		{
-			FSmartObjectSlot NewSlot;
-			
-			// Transform offset to world space, but KEEP Z at Actor level
-			// This prevents slots from ending up underground if the mesh origin is below ground
-			FVector WorldLoc = Owner->GetActorTransform().TransformPosition(SlotOffsets[i]);
-			WorldLoc.Z = ActorZ; // ✅ Force Z to Actor's Z level (ground)
-			
-			NewSlot.Location = WorldLoc;
-			NewSlot.Rotation = Owner->GetActorRotation();
-			NewSlot.bIsReserved = false;
-			NewSlot.Reserver = nullptr;
-
-			Slots.Add(NewSlot);
-		}
-
-		AINPC_LOG(Log, "%s: Initialized %d slots (Z=%.0f)", *Owner->GetName(), Slots.Num(), ActorZ);
-	}
-	else
-	{
-		// Fallback: Single slot at actor location
-		FSmartObjectSlot DefaultSlot;
-		DefaultSlot.Location = Owner->GetActorLocation();
-		DefaultSlot.Rotation = Owner->GetActorRotation();
-		DefaultSlot.bIsReserved = false;
-		DefaultSlot.Reserver = nullptr;
-
-		Slots.Add(DefaultSlot);
-
-		AINPC_LOG(Log, "%s: No SlotOffsets defined, using single slot at origin", *Owner->GetName());
+		const FVector Local = SlotOffsets.IsValidIndex(Index) ? SlotOffsets[Index] : FVector::ZeroVector;
+		Slots[Index].Location = Owner->GetActorTransform().TransformPosition(Local);
+		Slots[Index].Rotation = Owner->GetActorRotation();
 	}
 }
 
@@ -163,37 +148,26 @@ FVector USmartObjectComponent::GetInteractionLocation(int32 SlotIndex) const
 
 int32 USmartObjectComponent::TryReserveSlot(AActor* Reserver)
 {
-	if (!Reserver) return -1;
-
-	// First check if this actor already has a slot
+	if (!IsValid(Reserver)) return INDEX_NONE;
+	int32 Nearest = INDEX_NONE;
+	double BestDistance = TNumericLimits<double>::Max();
 	for (int32 i = 0; i < Slots.Num(); ++i)
 	{
-		if (Slots[i].Reserver == Reserver)
+		if (Slots[i].bIsReserved && Slots[i].Reserver == Reserver) return i;
+		if (IsValid(GetSlotReserver(i))) continue;
+		const double D = FVector::DistSquared(Reserver->GetActorLocation(), Slots[i].Location);
+		if (D < BestDistance)
 		{
-			return i; // Already reserved by this actor
+			BestDistance = D;
+			Nearest = i;
 		}
 	}
-
-	// Find first available slot
-	for (int32 i = 0; i < Slots.Num(); ++i)
+	if (Nearest != INDEX_NONE)
 	{
-		if (!Slots[i].bIsReserved)
-		{
-			Slots[i].bIsReserved = true;
-			Slots[i].Reserver = Reserver;
-
-			AINPC_LOG(Log, "%s: Slot %d reserved by %s", 
-				   *GetOwner()->GetName(), i, *Reserver->GetName());
-
-			return i;
-		}
+		Slots[Nearest].bIsReserved = true;
+		Slots[Nearest].Reserver = Reserver;
 	}
-
-	// No available slots
-	AINPC_LOG(Warning, "%s: All %d slots are occupied!", 
-		   *GetOwner()->GetName(), Slots.Num());
-
-	return -1;
+	return Nearest;
 }
 
 void USmartObjectComponent::ReleaseSlot(int32 SlotIndex, AActor* Reserver)
@@ -214,23 +188,16 @@ void USmartObjectComponent::ReleaseSlot(int32 SlotIndex, AActor* Reserver)
 
 bool USmartObjectComponent::HasAvailableSlot() const
 {
-	for (const FSmartObjectSlot& Slot : Slots)
-	{
-		if (!Slot.bIsReserved)
-		{
-			return true;
-		}
-	}
+	for (int32 Index = 0; Index < Slots.Num(); ++Index)
+		if (!GetSlotReserver(Index)) return true;
 	return false;
 }
 
 AActor* USmartObjectComponent::GetSlotReserver(int32 SlotIndex) const
 {
-	if (Slots.IsValidIndex(SlotIndex))
-	{
-		return Slots[SlotIndex].Reserver;
-	}
-	return nullptr;
+	if (!Slots.IsValidIndex(SlotIndex) || !Slots[SlotIndex].bIsReserved) return nullptr;
+	AActor* Actor = Slots[SlotIndex].Reserver;
+	return IsValid(Actor) && !Actor->ActorHasTag("Dead") && !Actor->ActorHasTag("Status.Dead") ? Actor : nullptr;
 }
 
 void USmartObjectComponent::GetAffordances_Implementation(TMap<FString, float>& OutAffordances)

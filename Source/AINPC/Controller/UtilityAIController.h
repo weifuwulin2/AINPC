@@ -8,7 +8,6 @@
 #include "UtilityAIController.generated.h"
 
 class UMetabolismComponent;
-class UStateTreeAIComponent;
 // 前置声明 (Forward Declarations)
 class UAIPerceptionComponent;
 class UAISenseConfig_Sight;
@@ -70,9 +69,6 @@ public:
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "AI Components")
     class UGoalComponent* GoalComp;
 
-    // 战斗 StateTree 组件 (Combat StateTree - starts idle, activated by Action_Attack)
-    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "AI Components")
-    UStateTreeAIComponent* CombatStateTreeComp;
 
     // =========================================================
     // 2. 感知配置 (Config)
@@ -96,6 +92,12 @@ public:
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "AI Data")
     EEmotionState CurrentEmotion = EEmotionState::Neutral;
 
+    // Resident emotion refresh flags (enabled only for residents in Discover)
+    bool bEvaluateResidentNeeds = false;
+    bool bExplicitMood = false;
+
+    void RefreshResidentEmotion();
+
     // 情绪矩阵配置表 (Emotion Matrix)
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "AI Configuration")
     UDataTable* EmotionMatrixTable;
@@ -116,6 +118,7 @@ public:
 protected:
     virtual void BeginPlay() override;
     virtual void OnPossess(APawn* InPawn) override;
+    virtual void OnUnPossess() override;
 
     // =========================================================
     // 5. 内部回调 (Callbacks)

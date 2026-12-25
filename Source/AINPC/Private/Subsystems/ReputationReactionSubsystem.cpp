@@ -17,6 +17,7 @@ void UReputationReactionSubsystem::Initialize(FSubsystemCollectionBase& Collecti
 {
 	Super::Initialize(Collection);
 
+	Collection.InitializeDependency<UEventBusSubsystem>();
 	LoadRules();
 
 	UEventBusSubsystem* EventBus = GetWorld()->GetSubsystem<UEventBusSubsystem>();
@@ -91,7 +92,7 @@ void UReputationReactionSubsystem::RegisterDefaultRules()
 	}
 	{
 		FReputationReactionRule R;
-		R.EventTag                     = AINPCTags::Event_Death_Witnessed;
+		R.EventTag                     = AINPCTags::Event_Death;
 		R.WitnessDeltaTowardInstigator = -30.0f; // Witnesses strongly dislike the killer
 		R.WitnessRadius                = 2500.0f;
 		Add(R);
@@ -157,16 +158,13 @@ void UReputationReactionSubsystem::OnEventReceived(const FEventMetadata& EventDa
 	const FSemanticEvent& Event = EventData.Event;
 
 	// Find matching rule by exact tag or parent tag
+	// Prefer the most specific match, independent of TMap iteration order.
 	const FReputationReactionRule* MatchedRule = nullptr;
-	for (const auto& Pair : Rules)
+	for (FGameplayTag Tag = Event.Verb; Tag.IsValid(); Tag = Tag.RequestDirectParent())
 	{
-		if (Event.Verb.MatchesTagExact(Pair.Key) || Event.Verb.MatchesTag(Pair.Key))
-		{
-			MatchedRule = &Pair.Value;
-			break;
-		}
+		MatchedRule = Rules.Find(Tag);
+		if (MatchedRule) break;
 	}
-
 	if (!MatchedRule) return;
 
 	ApplyReactionRule(Event, *MatchedRule);
@@ -174,10 +172,12 @@ void UReputationReactionSubsystem::OnEventReceived(const FEventMetadata& EventDa
 
 void UReputationReactionSubsystem::ApplyReactionRule(const FSemanticEvent& Event, const FReputationReactionRule& Rule)
 {
-	const float Scale = Rule.bScaleByMagnitude ? FMath::Max(Event.Magnitude, 0.01f) : 1.0f;
+	if (!FMath::IsFinite(Event.Magnitude)) return;
+	const float Scale = Rule.bScaleByMagnitude ? FMath::Clamp(Event.Magnitude, 0.f, 1.f) : 1.f;
 
 	AActor* Instigator = Event.Instigator.Get();
 	AActor* Target     = Event.Target.Get();
+	if (Target == Instigator || Scale <= 0.f) return;
 
 	// Helper to find FactionReputationComponent on Actor (checks Pawn and its Controller)
 	auto FindFactionComp = [](AActor* Actor) -> UFactionReputationComponent*
@@ -231,30 +231,29 @@ void UReputationReactionSubsystem::ApplyWitnessReaction(const FSemanticEvent& Ev
 	AActor* Target     = Event.Target.Get();
 	if (!IsValid(Instigator)) return;
 
-	const FVector Origin = Event.Location.IsNearlyZero()
-		? Instigator->GetActorLocation()
-		: Event.Location;
-
-	// Sphere overlap to find nearby Pawns
+	const FVector Origin = Event.Location;
 	TArray<FOverlapResult> Overlaps;
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(ReputationWitnessOverlap), false);
 	Params.AddIgnoredActor(Instigator);
 	if (IsValid(Target)) Params.AddIgnoredActor(Target);
 
-	World->OverlapMultiByChannel(
+	World->OverlapMultiByObjectType(
 		Overlaps,
 		Origin,
 		FQuat::Identity,
-		ECC_Pawn,
+		FCollisionObjectQueryParams(ECC_Pawn),
 		FCollisionShape::MakeSphere(Radius),
 		Params
 	);
 
 	int32 WitnessCount = 0;
+	TSet<AActor*> Seen;
 	for (const FOverlapResult& Overlap : Overlaps)
 	{
 		AActor* WitnessActor = Overlap.GetActor();
-		if (!IsValid(WitnessActor)) continue;
+		if (!IsValid(WitnessActor) || Seen.Contains(WitnessActor) ||
+			WitnessActor->ActorHasTag("Dead") || WitnessActor->ActorHasTag("Status.Dead")) continue;
+		Seen.Add(WitnessActor);
 
 		// Only apply to NPCs that have FactionReputationComponent
 		UFactionReputationComponent* WitnessComp = WitnessActor->FindComponentByClass<UFactionReputationComponent>();

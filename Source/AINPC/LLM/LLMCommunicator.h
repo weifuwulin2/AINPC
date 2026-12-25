@@ -82,6 +82,8 @@ class AINPC_API ULLMCommunicator : public UObject
 	GENERATED_BODY()
 
 public:
+    static ULLMCommunicator* CreateConfigured(UObject* Outer);
+
 	void Init(const FString& InApiKey, const FString& InUrl = TEXT("https://api.deepseek.com/chat/completions"));
 
 	// ============================================================

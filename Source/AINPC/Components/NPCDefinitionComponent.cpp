@@ -168,9 +168,22 @@ bool UNPCDefinitionComponent::GetPastEventDef(FPastEventDef& OutDef) const
 	return true;
 }
 
+FGuid UNPCDefinitionComponent::GetOrCreateNPCID()
+{
+	if (!PersistentNPCID.IsValid())
+	{
+		AActor* Owner = GetOwner();
+		PersistentNPCID = Owner && Owner->IsNetStartupActor()
+			? FGuid::NewDeterministicGuid(UWorld::RemovePIEPrefix(Owner->GetPathName()))
+			: FGuid::NewGuid();
+	}
+	return PersistentNPCID;
+}
+
 void UNPCDefinitionComponent::BeginPlay()
 {
 	Super::BeginPlay();
+	GetOrCreateNPCID();
 	
 	// Load from template if specified (unless deferred spawner has already injected fields).
 	if (!bSkipTemplateLoadOnBeginPlay)

@@ -3,6 +3,7 @@
 #include "AINPC.h"
 #include "GameFramework/Pawn.h"
 #include "Kismet/GameplayStatics.h"
+#include "Kismet/KismetSystemLibrary.h"
 #include "Components/PersonalityComponent.h"
 #include "Controller/UtilityAIController.h"
 #include "Components/CognitionComponent.h"
@@ -76,23 +77,20 @@ float UUtilityActionBase::CalculateScore(UNPCMentalState* MentalState, AAIContro
     APawn* ControlledPawn = Controller->GetPawn();
     if (!ControlledPawn || !IsValid(ControlledPawn) || ControlledPawn->IsPendingKillPending())
     {
-        if (bLogDebug) UE_LOG(LogAINPCUtility, Warning, TEXT("    [%s] ❌ Score=0: Pawn Invalid/Dead"), *ActionName);
+        if (bLogDebug) UE_LOG(LogAINPCUtility, Verbose, TEXT("    [%s] ❌ Score=0: Pawn Invalid/Dead"), *ActionName);
         return 0.0f;
     }
 
     // No Considerations = Just return BaseReward (simple actions)
-    if (Considerations.Num() == 0) 
+    const float CurrentTime = Controller->GetWorld() ? Controller->GetWorld()->GetTimeSeconds() : 0.f;
+    if (CheckCooldown(CurrentTime, bLogDebug) <= 0.f) return 0.f;
+    if (Considerations.Num() == 0)
     {
         if (bLogDebug) UE_LOG(LogAINPCUtility, Warning, TEXT("    [%s] ⚠️ No Considerations, returning BaseReward=%.2f"), *ActionName, BaseReward);
         return BaseReward;
     }
 
     // =========================================================
-    // Step 1: Cooldown Check (blocks scoring entirely if on cooldown)
-    // =========================================================
-    float CurrentTime = Controller->GetWorld() ? Controller->GetWorld()->GetTimeSeconds() : 0.0f;
-    float CooldownResult = CheckCooldown(CurrentTime, bLogDebug);
-    if (CooldownResult <= 0.0f) return 0.0f;
 
     // =========================================================
     // Step 2: Get PersonalityComponent (needed for multiple steps)
@@ -147,13 +145,13 @@ float UUtilityActionBase::CalculateScore(UNPCMentalState* MentalState, AAIContro
     // =========================================================
     if (bLogDebug)
     {
-        UE_LOG(LogAINPCUtility, Warning, TEXT("    [%s] 📊 Calculation Summary:"), *ActionName);
+        UE_LOG(LogAINPCUtility, Verbose, TEXT("    [%s] 📊 Calculation Summary:"), *ActionName);
         UE_LOG(LogAINPCUtility, Log, TEXT("      • Base Reward: %.2f"), BaseReward);
         UE_LOG(LogAINPCUtility, Log, TEXT("      • Motivation Sum: %.2f"), MotivationSum);
         UE_LOG(LogAINPCUtility, Log, TEXT("      • Intention Multiplier: x%.2f %s"), 1.0f + IntentionBonus, IntentionBonus > 0 ? TEXT("(✅ APPLIED)") : TEXT(""));
         UE_LOG(LogAINPCUtility, Log, TEXT("      • Schedule Bonus: +%.2f %s"), ScheduleBonus, ScheduleBonus > 0 ? TEXT("(✅ APPLIED)") : TEXT(""));
         UE_LOG(LogAINPCUtility, Log, TEXT("      • Context Product: %.2f"), ContextProduct);
-        UE_LOG(LogAINPCUtility, Warning, TEXT("      👉 FINAL SCORE = %.3f"), FinalScore);
+        UE_LOG(LogAINPCUtility, Verbose, TEXT("      👉 FINAL SCORE = %.3f"), FinalScore);
     }
 
     return FinalScore;
@@ -172,7 +170,7 @@ float UUtilityActionBase::CheckCooldown(float CurrentTime, bool bLogDebug) const
     {
         if (bLogDebug)
         {
-            UE_LOG(LogAINPCUtility, Warning, TEXT("    [%s] ❌ Score=0: Cooldown (%.1fs left)"), 
+            UE_LOG(LogAINPCUtility, Verbose, TEXT("    [%s] ❌ Score=0: Cooldown (%.1fs left)"),
                    *ActionName, CooldownTime - (CurrentTime - LastExecutedTime));
         }
         return 0.0f;
@@ -197,7 +195,7 @@ void UUtilityActionBase::CalculateConsiderations(
 
     if (bLogDebug)
     {
-        UE_LOG(LogAINPCUtility, Warning, TEXT("    [%s] Starting calculation: BaseReward=%.2f"), *ActionName, BaseReward);
+        UE_LOG(LogAINPCUtility, Verbose, TEXT("    [%s] Starting calculation: BaseReward=%.2f"), *ActionName, BaseReward);
     }
 
     for (int32 i = 0; i < Considerations.Num(); ++i)
@@ -263,7 +261,7 @@ void UUtilityActionBase::CalculateConsiderations(
             
             if (bLogDebug)
             {
-                UE_LOG(LogAINPCUtility, Warning, TEXT("      [Motivation %d] %s: Raw=%.3f × Weight=%.3f = %.3f (Sum=%.3f)"), 
+                UE_LOG(LogAINPCUtility, Verbose, TEXT("      [Motivation %d] %s: Raw=%.3f × Weight=%.3f = %.3f (Sum=%.3f)"),
                        i, *GetVariableNameFromInputType(Factor.InputType), 
                        EffectiveValue, PersonalityWeight, MotivationScore, OutMotivationSum);
             }
@@ -276,7 +274,7 @@ void UUtilityActionBase::CalculateConsiderations(
             
             if (bLogDebug)
             {
-                UE_LOG(LogAINPCUtility, Warning, TEXT("      [Context %d] %s: %.3f × %.3f = %.3f"), 
+                UE_LOG(LogAINPCUtility, Verbose, TEXT("      [Context %d] %s: %.3f × %.3f = %.3f"),
                        i, *GetVariableNameFromInputType(Factor.InputType), 
                        OldProduct, EffectiveValue, OutContextProduct);
             }
@@ -286,7 +284,7 @@ void UUtilityActionBase::CalculateConsiderations(
             {
                 if (bLogDebug)
                 {
-                    UE_LOG(LogAINPCUtility, Error, TEXT("      ⛔ ABORTING: Context '%s' is 0!"), 
+                    UE_LOG(LogAINPCUtility, Verbose, TEXT("      Ineligible: context '%s' is 0!"),
                            *GetVariableNameFromInputType(Factor.InputType));
                 }
                 return;
@@ -314,7 +312,7 @@ float UUtilityActionBase::CalculateIntentionBonus(UNPCMentalState* MentalState, 
         
         if (bLogDebug)
         {
-            UE_LOG(LogAINPCUtility, Warning, TEXT("      [Intention] 🧠 LLM MATCH! ActionTag:'%s' matches MentalState:'%s'. Bonus:+%.2f"), 
+            UE_LOG(LogAINPCUtility, Verbose, TEXT("      [Intention] 🧠 LLM MATCH! ActionTag:'%s' matches MentalState:'%s'. Bonus:+%.2f"),
                    *IntentionTag.ToString(), *MentalState->Intention, Bonus);
         }
         return Bonus;
@@ -340,11 +338,12 @@ float UUtilityActionBase::CalculateScheduleBonus(AAIController* Controller, bool
     if (!GoalComp) return 0.0f;
     
     FGameplayTag ScheduledActivity = GoalComp->GetScheduledActivity();
-    if (ScheduledActivity.IsValid() && ScheduledActivity.MatchesTag(ActivityTag))
+    // Accept a broad work block for its specific actions, without matching siblings.
+    if (ScheduledActivity.IsValid() && (ActivityTag.MatchesTag(ScheduledActivity) || ScheduledActivity.MatchesTag(ActivityTag)))
     {
         if (bLogDebug)
         {
-            UE_LOG(LogAINPCUtility, Warning, TEXT("      [Schedule] 📅 SCHEDULE MATCH! ActivityTag:'%s' matches Schedule:'%s'. Bonus:+1.0"), 
+            UE_LOG(LogAINPCUtility, Verbose, TEXT("      [Schedule] 📅 SCHEDULE MATCH! ActivityTag:'%s' matches Schedule:'%s'. Bonus:+1.0"),
                    *ActivityTag.ToString(), *ScheduledActivity.ToString());
         }
         return 1.0f;
@@ -413,7 +412,7 @@ float UUtilityActionBase::ApplyEmotionMatrix(float Score, AAIController* Control
         
         if (bLogDebug && FMath::Abs(EmotionMultiplier - 1.0f) > KINDA_SMALL_NUMBER)
         {
-            UE_LOG(LogAINPCUtility, Warning, TEXT("      [Emotion] 🎭 Multiplier Applied: %s->%s (x%.2f)"), 
+            UE_LOG(LogAINPCUtility, Verbose, TEXT("      [Emotion] 🎭 Multiplier Applied: %s->%s (x%.2f)"),
                    *CleanEmotionName, *ActivityTag.ToString(), EmotionMultiplier);
         }
         
@@ -466,7 +465,7 @@ float UUtilityActionBase::ApplyDirectiveModifier(float Score, AAIController* Con
                 
                 if (bLogDebug)
                 {
-                    UE_LOG(LogAINPCUtility, Warning, TEXT("      [Scene] 🎬 IN SCENE: Directive Multiplier Boosted x%.1f"), NarrativeBoost);
+                    UE_LOG(LogAINPCUtility, Verbose, TEXT("      [Scene] 🎬 IN SCENE: Directive Multiplier Boosted x%.1f"), NarrativeBoost);
                 }
             }
         }
@@ -530,8 +529,19 @@ float UUtilityActionBase::GetConsiderationValue(EUtilityInputType InputType, UNP
         
         // ✅ 社交层 (Belonging)
         case EUtilityInputType::Loneliness:
+        {
+            if (AUtilityAIController* UtilityController = Cast<AUtilityAIController>(Controller))
+            {
+                if (UtilityController->bEvaluateResidentNeeds)
+                {
+                    const float StateLoneliness = State ? State->Loneliness : 0.0f;
+                    const float TargetLoneliness = Interpolator ? Interpolator->GetTargetValue(TEXT("Loneliness")) : 0.0f;
+                    return FMath::Max(StateLoneliness, TargetLoneliness);
+                }
+            }
             return Interpolator ? Interpolator->GetTargetValue(TEXT("Loneliness")) : (State ? State->Loneliness : 0.0f);
-        
+        }
+
         // ✅ 尊严层 (Esteem)
         case EUtilityInputType::Indignity:
             return Interpolator ? Interpolator->GetTargetValue(TEXT("Indignity")) : (State ? State->Indignity : 0.0f);
@@ -642,15 +652,11 @@ float UUtilityActionBase::GetConsiderationValue(EUtilityInputType InputType, UNP
             if (!BotPawn || !Controller->GetWorld()) return 0.0f;
 
             // 获取自己的阵营
-            FName MyFactionID = UFactionReputationComponent::GetFactionID(BotPawn);
-            float CheckRadiusSq = FMath::Square(1500.0f); // 15m 范围内
-
-            // 这里我们简单起见，利用 UGameplayStatics::GetAllActorsOfClass 检查所有 Character
-            // 然后过滤掉 Enemy 和 Self
-            TArray<AActor*> AllChars;
-            UGameplayStatics::GetAllActorsOfClass(Controller->GetWorld(), ACharacter::StaticClass(), AllChars);
-
-            for (AActor* Actor : AllChars)
+            const float CheckRadiusSq = FMath::Square(1500.0f);
+            TArray<AActor*> Nearby;
+            UKismetSystemLibrary::SphereOverlapActors(BotPawn, BotPawn->GetActorLocation(), 1500.f,
+                {UEngineTypes::ConvertToObjectType(ECC_Pawn)}, ACharacter::StaticClass(), {BotPawn}, Nearby);
+            for (AActor* Actor : Nearby)
             {
                 if (Actor == BotPawn) continue;
 
@@ -807,19 +813,19 @@ bool UUtilityActionBase::CheckExitConditions(UNPCMentalState* MentalState, AAICo
         bool bConditionMet = false;
         switch (Condition.Operator)
         {
-            case EComparisonOperator::LessThan:
+            case EUtilityComparisonOperator::LessThan:
                 bConditionMet = CurrentValue < Condition.Threshold;
                 break;
-            case EComparisonOperator::LessThanOrEqual:
+            case EUtilityComparisonOperator::LessThanOrEqual:
                 bConditionMet = CurrentValue <= Condition.Threshold;
                 break;
-            case EComparisonOperator::GreaterThan:
+            case EUtilityComparisonOperator::GreaterThan:
                 bConditionMet = CurrentValue > Condition.Threshold;
                 break;
-            case EComparisonOperator::GreaterThanOrEqual:
+            case EUtilityComparisonOperator::GreaterThanOrEqual:
                 bConditionMet = CurrentValue >= Condition.Threshold;
                 break;
-            case EComparisonOperator::Equals:
+            case EUtilityComparisonOperator::Equals:
                 bConditionMet = FMath::IsNearlyEqual(CurrentValue, Condition.Threshold, 0.01f);
                 break;
         }

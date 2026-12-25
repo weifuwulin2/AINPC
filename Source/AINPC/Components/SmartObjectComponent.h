@@ -108,4 +108,5 @@ protected:
 private:
 	// Populate Slots array from SlotOffsets
 	void InitializeSlots();
+	void RefreshSlotTransforms();
 };

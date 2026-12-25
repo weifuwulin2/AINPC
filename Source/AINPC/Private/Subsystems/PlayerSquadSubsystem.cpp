@@ -36,7 +36,7 @@ FString UPlayerSquadSubsystem::GetPartyContextDescription() const
 	{
 		if (!Member) continue;
 
-		FString Name = Member->GetActorLabel();
+		FString Name = Member->GetActorNameOrLabel();
 		FString Status = TEXT("Healthy");
 
 		// Simple Health Check if it's a Character (Assuming standard damage handling or custom component later)

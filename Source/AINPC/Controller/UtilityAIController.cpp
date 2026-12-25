@@ -1,4 +1,6 @@
 #include "UtilityAIController.h"
+#include "Social/SocialGameplayTags.h"
+#include "Subsystems/TargetSelectionSubsystem.h"
 
 // 引入所有需要的组件和配置头文件
 #include "Components/SensoryComponent.h"
@@ -9,7 +11,6 @@
 #include "Components/MetabolismComponent.h"
 #include "Components/GoalComponent.h"
 #include "Components/FactionReputationComponent.h"
-#include "Components/StateTreeAIComponent.h"
 #include "UtilityAI/UNPCMentalState.h" 
 #include "UtilityAI/EmotionEvaluator.h" // Add this 
 #include "Components/NPCDefinitionComponent.h" // Add this
@@ -39,12 +40,6 @@ AUtilityAIController::AUtilityAIController()
     MetabolismComp = CreateDefaultSubobject<UMetabolismComponent>(TEXT("MetabolismComponent"));
     GoalComp = CreateDefaultSubobject<UGoalComponent>(TEXT("GoalComponent"));
 
-    // 战斗 StateTree 组件 (idle until Action_Attack activates it)
-    CombatStateTreeComp = CreateDefaultSubobject<UStateTreeAIComponent>(TEXT("CombatStateTreeComponent"));
-    if (CombatStateTreeComp)
-    {
-        CombatStateTreeComp->SetStartLogicAutomatically(false);
-    }
 
     // =========================================================
     // 2. ✅ 配置 Detour Crowd 避让系统 (SUPERIOR to RVO!)
@@ -121,6 +116,17 @@ AUtilityAIController::AUtilityAIController()
 
     // ✅ Note: CrowdFollowingComponent already configured above
     // Additional avoidance settings will be applied in OnPossess() for CharacterMovementComponent
+}
+
+void AUtilityAIController::OnUnPossess()
+{
+    bEvaluateResidentNeeds = false;
+    bExplicitMood = false;
+    if (CognitionComp) CognitionComp->ResetPendingRequests();
+    if (UtilityComp) UtilityComp->StopCurrentAction();
+    if (GetWorld())
+        if (auto* Targets = GetWorld()->GetSubsystem<UTargetSelectionSubsystem>()) Targets->InvalidateCache(this);
+    Super::OnUnPossess();
 }
 
 void AUtilityAIController::OnPossess(APawn* InPawn)
@@ -284,12 +290,8 @@ void AUtilityAIController::OnPossess(APawn* InPawn)
 
 void AUtilityAIController::BeginPlay()
 {
-    Super::BeginPlay();
-
-    // =========================================================
-    // 3. 初始化共享数据 (MentalState)
-    // =========================================================
     MentalState = NewObject<UNPCMentalState>(this);
+    Super::BeginPlay();
 
     // =========================================================
     // 4. 神经接驳 (Wiring everything together)
@@ -407,20 +409,27 @@ void AUtilityAIController::OnSemanticEventReceived(const FSemanticEvent& Event)
         MemoryComp->CommitEvent(Event);
     }
 
-    // ✅ Trigger Cognition to process this event (replaces legacy RelaySensoryToCognition)
-    if (CognitionComp)
+    // Neutral player sight is observation, not an invitation to speak.
+    const APawn* SeenPawn = Cast<APawn>(Event.Target.Get());
+    const bool bNeutralPlayerVision = Event.Verb == AINPCTags::Perception_Vision &&
+        SeenPawn && SeenPawn->IsPlayerControlled() && Event.Magnitude <= .5f;
+    // Passively observed neutral NPC work/idle changes should not trigger LLM greetings.
+    const bool bPassiveNeutralNPCWork = Event.Verb == AINPCTags::Interaction_Investigate &&
+        Event.Magnitude <= 0.3f && SeenPawn && !SeenPawn->IsPlayerControlled();
+
+    if (CognitionComp && !bNeutralPlayerVision && !bPassiveNeutralNPCWork)
     {
         // Track who just spoke to us (for target selection priority)
-        if (Event.Instigator && Event.Content.Contains(TEXT("said to you")))
+        if (Event.Instigator && Event.Verb == AINPCTags::Social_Chat)
         {
-            CognitionComp->LastSpeaker = Event.Instigator;
-            CognitionComp->LastSpeakerTime = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0f;
+            CognitionComp->ProcessSpeech(Event.Instigator.Get(), Event.Content, Event.Magnitude);
         }
-
-        CognitionComp->ProcessStimulus(Event.Content, false, Event.Magnitude);
+        else
+        {
+            CognitionComp->ProcessStimulus(Event.Content, false, Event.Magnitude);
+        }
     }
 
-    // Request debug log
     if (UtilityComp)
     {
         UtilityComp->RequestDebugLog();
@@ -428,6 +437,25 @@ void AUtilityAIController::OnSemanticEventReceived(const FSemanticEvent& Event)
 }
 
 
+
+void AUtilityAIController::RefreshResidentEmotion()
+{
+    if (!(bEvaluateResidentNeeds && !bExplicitMood && PersonalityComp && MentalState))
+    {
+        return;
+    }
+
+    const EEmotionState NewEmotion = UEmotionEvaluator::CalculateEmotion(MentalState, PersonalityComp->MaslowWeights);
+    const bool bChanged = (NewEmotion != CurrentEmotion);
+
+    CurrentEmotion = NewEmotion;
+    MentalState->CurrentEmotion = CurrentEmotion;
+
+    if (bChanged && EmotionDisplayComp)
+    {
+        EmotionDisplayComp->ShowEmotion(StaticEnum<EEmotionState>()->GetNameStringByValue(static_cast<int64>(CurrentEmotion)));
+    }
+}
 
 void AUtilityAIController::OnMindUpdated(const FMentalState& NewState)
 {
@@ -480,6 +508,7 @@ void AUtilityAIController::OnMindUpdated(const FMentalState& NewState)
 
         // 如果 LLM 没有强制指定，则使用 EmotionEvaluator 基于数值计算
         // If LLM didn't force emotion, calculate based on stats
+        bExplicitMood = bUseLLMEmotion;
         if (!bUseLLMEmotion && PersonalityComp)
         {
             // 使用 EmotionEvaluator 计算当前情绪

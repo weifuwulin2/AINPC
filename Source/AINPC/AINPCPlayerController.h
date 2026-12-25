@@ -17,6 +17,8 @@ UCLASS(abstract)
 class AAINPCPlayerController : public APlayerController
 {
 	GENERATED_BODY()
+	friend class FVillageChatTest;
+	friend class UPlayerDialogueWidget;
 	
 protected:
 
@@ -42,6 +44,9 @@ protected:
 	/** Chat Widget Instance */
 	UPROPERTY()
 	TObjectPtr<class UPlayerDialogueWidget> ChatWidgetInstance;
+
+	/** True while the chat widget is open (guards against duplicate submits on focus loss) */
+	bool bChatOpen = false;
     
     /** Toggle Chat UI */
     UFUNCTION(BlueprintCallable, Category = "UI")

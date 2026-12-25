@@ -9,6 +9,8 @@
 #include "Social/SocialGameplayTags.h"
 #include "Subsystems/NarrativeHistorySubsystem.h"
 #include "Utilities/FactionHelpers.h"
+#include "Utilities/AINPCHelpers.h"
+#include "GameFramework/PlayerController.h"
 
 namespace
 {
@@ -95,7 +97,7 @@ bool UFactionReputationComponent::EvaluateCombatPolicy(const AActor* Source, con
 {
 	if (!Source || !Target) return false;
 
-	FACTION_REPUTATION_LOG(Warning, "🔍 [CombatPolicy] Evaluating: %s → %s", *Source->GetName(), *Target->GetName());
+	FACTION_REPUTATION_LOG(Verbose, "🔍 [CombatPolicy] Evaluating: %s → %s", *Source->GetName(), *Target->GetName());
 
 	// 1. Physical Incapacitation (Highest Priority - Never Combat)
 	if (Source->ActorHasTag("Status.Dead") || Target->ActorHasTag("Status.Dead"))
@@ -121,7 +123,7 @@ bool UFactionReputationComponent::EvaluateCombatPolicy(const AActor* Source, con
 		
 		if (bHasAny)
 		{
-			FACTION_REPUTATION_LOG(Warning, "   ✅ %s has Combat Tag: Event.Danger=%d, Directive=%d, GuardsHostile=%d, Legacy=%d", 
+			FACTION_REPUTATION_LOG(Verbose, "   ✅ %s has Combat Tag: Event.Danger=%d, Directive=%d, GuardsHostile=%d, Legacy=%d",
 				*Actor->GetName(), bHasCombat, bHasDirective, bHasGuardsHostile, bHasLegacy);
 		}
 		
@@ -133,7 +135,7 @@ bool UFactionReputationComponent::EvaluateCombatPolicy(const AActor* Source, con
 	
 	if (bSourceHasCombat || bTargetHasCombat)
 	{
-		FACTION_REPUTATION_LOG(Warning, "   ✅ ALLOWED: Combat Tag Override (Source=%d, Target=%d)", bSourceHasCombat, bTargetHasCombat);
+		FACTION_REPUTATION_LOG(Verbose, "   ✅ ALLOWED: Combat Tag Override (Source=%d, Target=%d)", bSourceHasCombat, bTargetHasCombat);
 		return true;
 	}
 
@@ -141,7 +143,7 @@ bool UFactionReputationComponent::EvaluateCombatPolicy(const AActor* Source, con
 	if (Source->ActorHasTag("Combat.AlwaysHostile") || Target->ActorHasTag("Combat.AlwaysHostile"))
 	{
 		// Also check Pawn/Controller pair for the tag
-		FACTION_REPUTATION_LOG(Warning, "   ✅ ALLOWED: Combat.AlwaysHostile tag (Monster bypass)");
+		FACTION_REPUTATION_LOG(Verbose, "   ✅ ALLOWED: Combat.AlwaysHostile tag (Monster bypass)");
 		return true;
 	}
 	// Check Pawn/Controller pair for AlwaysHostile tag
@@ -159,7 +161,7 @@ bool UFactionReputationComponent::EvaluateCombatPolicy(const AActor* Source, con
 	};
 	if (HasAlwaysHostileTag(Source) || HasAlwaysHostileTag(Target))
 	{
-		FACTION_REPUTATION_LOG(Warning, "   ✅ ALLOWED: Combat.AlwaysHostile on Pawn/Controller pair (Monster bypass)");
+		FACTION_REPUTATION_LOG(Verbose, "   ✅ ALLOWED: Combat.AlwaysHostile on Pawn/Controller pair (Monster bypass)");
 		return true;
 	}
 
@@ -169,7 +171,7 @@ bool UFactionReputationComponent::EvaluateCombatPolicy(const AActor* Source, con
 
 	if (bSourceInScene || bTargetInScene)
 	{
-		FACTION_REPUTATION_LOG(Warning, "   ❌ DENIED: Scene Safety (Source.InScene=%d, Target.InScene=%d)", bSourceInScene, bTargetInScene);
+		FACTION_REPUTATION_LOG(Verbose, "   ❌ DENIED: Scene Safety (Source.InScene=%d, Target.InScene=%d)", bSourceInScene, bTargetInScene);
 		return false;
 	}
 
@@ -203,7 +205,7 @@ float UFactionReputationComponent::GetAttitudeTowards(AActor* Target) const
 	{
 		if (const FSocialBond* Bond = SocialBonds.Find(StableTargetID))
 		{
-			return BondTypeToAttitude(Bond->Type);
+			return Bond->Attitude >= 0.f ? Bond->Attitude : BondTypeToAttitude(Bond->Type);
 		}
 	}
 
@@ -239,55 +241,14 @@ float UFactionReputationComponent::GetAttitudeTowards(AActor* Target) const
 
 FName UFactionReputationComponent::GetStableSocialID(AActor* Target) const
 {
-	if (!Target)
-	{
-		return NAME_None;
-	}
-
-	auto ResolveFromActor = [](AActor* Actor) -> FName
-	{
-		if (!Actor)
-		{
-			return NAME_None;
-		}
-
-		if (const UNPCDefinitionComponent* DefComp = Actor->FindComponentByClass<UNPCDefinitionComponent>())
-		{
-			const FName NameID = DefComp->GetNameID();
-			if (!NameID.IsNone() && NameID != "None")
-			{
-				return NameID;
-			}
-		}
-
-		return NAME_None;
-	};
-
-	FName StableID = ResolveFromActor(Target);
-	if (!StableID.IsNone())
-	{
-		return StableID;
-	}
-
-	if (AAIController* AsController = Cast<AAIController>(Target))
-	{
-		StableID = ResolveFromActor(AsController->GetPawn());
-		if (!StableID.IsNone())
-		{
-			return StableID;
-		}
-	}
-
-	if (APawn* AsPawn = Cast<APawn>(Target))
-	{
-		StableID = ResolveFromActor(AsPawn->GetController());
-		if (!StableID.IsNone())
-		{
-			return StableID;
-		}
-	}
-
-	return Target->GetFName();
+	if (!IsValid(Target)) return NAME_None;
+	if (auto* Controller = Cast<AController>(Target))
+		if (Controller->GetPawn()) Target = Controller->GetPawn();
+	if (auto* Definition = AINPCHelpers::GetNPCDefinitionComponent(Target))
+		return FName(*Definition->GetOrCreateNPCID().ToString(EGuidFormats::Digits));
+	if (APawn* Pawn = Cast<APawn>(Target); Pawn && Pawn->IsPlayerControlled())
+		return FName(*FString::Printf(TEXT("Player_%d"), UGameplayStatics::GetPlayerControllerID(Cast<APlayerController>(Pawn->GetController()))));
+	return FName(*UWorld::RemovePIEPrefix(Target->GetPathName()));
 }
 
 bool UFactionReputationComponent::TryResolveSeedRelationship(AActor* Target, float& OutAttitude, FSocialBond& OutBond) const
@@ -312,8 +273,16 @@ bool UFactionReputationComponent::TryResolveSeedRelationship(AActor* Target, flo
 		return false;
 	}
 
-	FName SourceID = GetStableSocialID(GetOwner());
-	FName TargetID = GetStableSocialID(Target);
+	// Existing seed tables are authored against name rows, not runtime bond keys.
+	auto SeedKey = [](AActor* Actor) -> FName
+	{
+		if (!Actor) return NAME_None;
+		if (const auto* Def = AINPCHelpers::GetNPCDefinitionComponent(Actor))
+			if (!Def->GetNameID().IsNone()) return Def->GetNameID();
+		return Actor->GetFName();
+	};
+	const FName SourceID = SeedKey(GetOwner());
+	const FName TargetID = SeedKey(Target);
 	if (SourceID.IsNone() || TargetID.IsNone())
 	{
 		return false;
@@ -337,6 +306,7 @@ bool UFactionReputationComponent::TryResolveSeedRelationship(AActor* Target, flo
 
 	OutAttitude = FMath::Clamp(SeedAttitude, 0.0f, 100.0f);
 	OutBond.Type = SeedBondType;
+	OutBond.Attitude = OutAttitude;
 	OutBond.BondSalience = FMath::Clamp(SeedSalience, 0, 10);
 	OutBond.RelationshipSummary = SeedSummary;
 	OutBond.LastInteractionTime = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0f;
@@ -367,6 +337,7 @@ void UFactionReputationComponent::EnsureInitialRelationshipWith(AActor* Target, 
 	const float ClampedAttitude = FMath::Clamp(SuggestedAttitude, 0.0f, 100.0f);
 	FSocialBond InitialBond;
 	InitialBond.Type = AttitudeToBondType(ClampedAttitude);
+	InitialBond.Attitude = ClampedAttitude;
 	InitialBond.BondSalience = 1;
 	InitialBond.RelationshipSummary = SuggestedSummary.IsEmpty()
 		? FString::Printf(TEXT("My initial impression of %s is %s (%.0f/100)."),
@@ -467,7 +438,7 @@ void UFactionReputationComponent::ModifyReputation(AActor* Target, float Delta)
 	{
 		if (const FSocialBond* ExistingBond = SocialBonds.Find(TargetID))
 		{
-			Current = BondTypeToAttitude(ExistingBond->Type);
+			Current = ExistingBond->Attitude >= 0.f ? ExistingBond->Attitude : BondTypeToAttitude(ExistingBond->Type);
 		}
 		else
 		{
@@ -535,6 +506,7 @@ void UFactionReputationComponent::ModifyReputation(AActor* Target, float Delta)
 	{
 		FSocialBond& Bond = SocialBonds.FindOrAdd(TargetID);
 		Bond.Type = NewBondType;
+		Bond.Attitude = NewVal;
 		Bond.BondSalience = FMath::Clamp(Bond.BondSalience + (bCrossedBondThreshold ? 2 : 1), 0, 10);
 		Bond.LastInteractionTime = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0f;
 

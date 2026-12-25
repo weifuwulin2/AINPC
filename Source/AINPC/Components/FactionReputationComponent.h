@@ -47,10 +47,10 @@ public:
 	TMap<AActor*, float> PersonalReputations;
 
 	/**
-	 * Semantic social bonds keyed by stable actor identity (NameID when available).
+	 * Semantic social bonds keyed by stable actor identity.
 	 * Complements PersonalReputations numeric overrides.
 	 */
-	UPROPERTY(VisibleAnywhere, BlueprintReadWrite, Category = "Faction|Social")
+	UPROPERTY(VisibleAnywhere, BlueprintReadWrite, SaveGame, Category = "Faction|Social")
 	TMap<FName, FSocialBond> SocialBonds;
 
 	/** Broadcast when relationship attitude changes (useful for reflection hooks/UI/debug). */
@@ -86,7 +86,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Faction")
 	void ModifyReputation(AActor* Target, float Delta);
 
-	/** Get stable relationship key for actor (prefers NPCDefinition NameID). */
+	/** Get stable relationship key for actor (independent of the display name). */
 	UFUNCTION(BlueprintCallable, Category = "Faction|Social")
 	FName GetStableSocialID(AActor* Target) const;
 

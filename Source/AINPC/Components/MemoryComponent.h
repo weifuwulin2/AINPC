@@ -65,6 +65,10 @@ public:
 	
 	// Clear all short-term memories (called after Dreaming consolidation)
 	void ClearShortTermMemories();
+
+	// Only remove memories that were in a successfully summarized request.
+	FString BuildSnapshot(TSet<FGuid>& OutIds, int32 Limit = 15) const;
+	void ApplySnapshot(const TSet<FGuid>& Ids, const TArray<FString>& Insights);
 	
 	// ✅ Mark all memories about a specific actor as resolved (e.g., when target dies)
 	UFUNCTION(BlueprintCallable, Category = "AI | Memory")

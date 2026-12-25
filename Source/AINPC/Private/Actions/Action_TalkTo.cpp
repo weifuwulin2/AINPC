@@ -3,7 +3,8 @@
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Kismet/GameplayStatics.h"
-#include "EngineUtils.h"
+#include "Kismet/KismetSystemLibrary.h"
+#include "Utilities/FactionHelpers.h"
 #include "Components/SensoryComponent.h"
 #include "Controller/UtilityAIController.h"
 #include "Components/CognitionComponent.h"
@@ -34,6 +35,7 @@ void UAction_TalkTo::Enter_Implementation(AAIController* Controller)
 	if (UWorld* World = Controller ? Controller->GetWorld() : nullptr)
 	{
 		ExecutionTime = World->GetTimeSeconds();
+		LastChatTime = ExecutionTime;
 	}
 
 	// Reset conversation state
@@ -69,7 +71,9 @@ void UAction_TalkTo::Execute_Implementation(AAIController* Controller)
 	if (!ControlledPawn) return;
 
 	// 1. Validate Target
-	bool bTargetInvalid = !CurrentTarget || !IsValid(CurrentTarget) || CurrentTarget->IsPendingKillPending() || CurrentTarget->ActorHasTag("Dead");
+	const float Elapsed = FMath::Max(0.f, World->GetTimeSeconds() - LastChatTime);
+	LastChatTime = World->GetTimeSeconds();
+	const bool bTargetInvalid = !IsValidTalkTarget(Controller, CurrentTarget);
 	
 	if (bTargetInvalid)
 	{
@@ -83,7 +87,8 @@ void UAction_TalkTo::Execute_Implementation(AAIController* Controller)
 		else
 		{
 			// No valid target - track how long we've been without one
-			NoTargetTimer += World->GetDeltaSeconds();
+			Controller->ClearFocus(EAIFocusPriority::Gameplay);
+			NoTargetTimer += Elapsed;
 			if (NoTargetTimer > 5.0f)
 			{
 				// Stuck with no target for too long - satisfy needs to allow exit
@@ -117,8 +122,7 @@ void UAction_TalkTo::Execute_Implementation(AAIController* Controller)
 		// ✅ Auto-speech timer: only generate new speech if conversation not yet satisfied
 		if (!bConversationSatisfied)
 		{
-			float DeltaTime = World->GetDeltaSeconds();
-			ConversationTimer += DeltaTime;
+			ConversationTimer += Elapsed;
 
 			if (ConversationTimer >= AutoSpeakInterval)
 			{
@@ -129,51 +133,15 @@ void UAction_TalkTo::Execute_Implementation(AAIController* Controller)
 					if (UAICon->CognitionComp)
 					{
 						FString Stimulus = BuildConversationStimulus(Controller, CurrentTarget);
-						UAICon->CognitionComp->ProcessStimulus(Stimulus);
+						UAICon->CognitionComp->StartConversation(CurrentTarget, Stimulus);
 						UE_LOG(LogTemp, Log, TEXT("[Action_TalkTo] Auto-speak triggered after %.1fs"), AutoSpeakInterval);
 					}
 				}
 			}
 		}
 
-		// Poll for Speech output every frame (independent of auto-speak trigger)
-		if (AUtilityAIController* UAICon = Cast<AUtilityAIController>(Controller))
-		{
-			if (UAICon->MentalState && !UAICon->MentalState->Speech.IsEmpty())
-			{
-				FString SpokenMessage = UAICon->MentalState->Speech;
-				UAICon->MentalState->Speech = "";
-
-				// Show speech bubble on self (visual only)
-				if (UAICon->SensoryComp)
-				{
-					UAICon->SensoryComp->ReceiveSpeech(ControlledPawn, SpokenMessage);
-				}
-
-				// Deliver speech to conversation target so they can hear and respond
-				if (CurrentTarget)
-				{
-					// Try target's controller first (NPC case)
-					if (APawn* TargetPawn = Cast<APawn>(CurrentTarget))
-					{
-						if (AUtilityAIController* TargetAI = Cast<AUtilityAIController>(TargetPawn->GetController()))
-						{
-							TargetAI->ReceiveSpeech(ControlledPawn, SpokenMessage);
-						}
-					}
-					// Fallback: target might be a controller directly
-					else if (AUtilityAIController* TargetAI = Cast<AUtilityAIController>(CurrentTarget))
-					{
-						TargetAI->ReceiveSpeech(ControlledPawn, SpokenMessage);
-					}
-				}
-
-				UE_LOG(LogTemp, Log, TEXT("[Action_TalkTo] %s said to %s: %s"),
-					*ControlledPawn->GetName(),
-					CurrentTarget ? *CurrentTarget->GetName() : TEXT("nobody"),
-					*SpokenMessage);
-			}
-		}
+		// The validated model callback delivers to its captured listener, even
+		// when work has resumed before the reply arrives.
 	}
 }
 
@@ -218,6 +186,35 @@ void UAction_TalkTo::MarkConversationSatisfied(AAIController* Controller)
 	UE_LOG(LogTemp, Log, TEXT("[Action_TalkTo] Conversation satisfied - Loneliness reduced, yielding soon"));
 }
 
+bool UAction_TalkTo::IsValidTalkTarget(AAIController* Controller, AActor* Target) const
+{
+	if (!Controller || !IsValid(Target) || Target->IsPendingKillPending())
+	{
+		return false;
+	}
+	APawn* MyPawn = Controller->GetPawn();
+	ACharacter* Candidate = Cast<ACharacter>(Target);
+	if (!MyPawn || !Candidate || Candidate == MyPawn)
+	{
+		return false;
+	}
+	// A nearby player can type to us. Sight alone does not initiate a conversation.
+	if (Candidate->IsPlayerControlled()) return false;
+	if (Candidate->ActorHasTag("Dead") || Candidate->ActorHasTag("Enemy") || Candidate->ActorHasTag("Status.Dead"))
+	{
+		return false;
+	}
+	if (FactionHelpers::AreActorsHostile(MyPawn, Candidate))
+	{
+		return false;
+	}
+	if (Candidate->GetMesh() && Candidate->GetMesh()->IsSimulatingPhysics())
+	{
+		return false;
+	}
+	return true;
+}
+
 AActor* UAction_TalkTo::FindBestTalkTarget(AAIController* Controller)
 {
 	if (!Controller || !Controller->GetWorld()) return nullptr;
@@ -227,15 +224,14 @@ AActor* UAction_TalkTo::FindBestTalkTarget(AAIController* Controller)
 	AActor* BestCandidate = nullptr;
 	float ClosestDistSq = FLT_MAX;
 
-	for (TActorIterator<ACharacter> It(Controller->GetWorld()); It; ++It)
+	TArray<AActor*> Nearby;
+	UKismetSystemLibrary::SphereOverlapActors(MyPawn, MyPawn->GetActorLocation(), 1500.f,
+		{UEngineTypes::ConvertToObjectType(ECC_Pawn)}, ACharacter::StaticClass(), {MyPawn}, Nearby);
+	for (AActor* Actor : Nearby)
 	{
-		ACharacter* Candidate = *It;
+		ACharacter* Candidate = Cast<ACharacter>(Actor);
 		
-		if (Candidate == MyPawn) continue;
-		if (!IsValid(Candidate) || Candidate->IsPendingKillPending()) continue;
-        if (Candidate->ActorHasTag("Dead")) continue;
-        if (Candidate->ActorHasTag("Enemy")) continue; 
-		if (Candidate->GetMesh() && Candidate->GetMesh()->IsSimulatingPhysics()) continue;
+		if (!IsValidTalkTarget(Controller, Candidate)) continue;
 
 		float DistSq = FVector::DistSquared(MyPawn->GetActorLocation(), Candidate->GetActorLocation());
 		if (DistSq < ClosestDistSq)

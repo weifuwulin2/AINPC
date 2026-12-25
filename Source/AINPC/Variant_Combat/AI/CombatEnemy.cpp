@@ -2,6 +2,7 @@
 
 
 #include "CombatEnemy.h"
+#include "Utilities/FactionHelpers.h"
 
 #include "AINPC.h"
 #include "Components/CapsuleComponent.h"
@@ -18,6 +19,8 @@
 #include "Components/GoalComponent.h"
 #include "Components/MonsterComponent.h"
 #include "Controller/UtilityAIController.h"
+#include "Components/UtilityAIComponent.h"
+#include "Components/CognitionComponent.h"
 #include "Components/SensoryComponent.h"
 #include "Components/FactionReputationComponent.h"
 #include "Kismet/GameplayStatics.h"
@@ -28,9 +31,6 @@
 ACombatEnemy::ACombatEnemy()
 {
 	PrimaryActorTick.bCanEverTick = true;
-
-	// bind the attack montage ended delegate
-	OnAttackMontageEnded.BindUObject(this, &ACombatEnemy::AttackMontageEnded);
 
 	// set the AI Controller class by default (Use UtilityAIController for full Utility AI support)
 	AIControllerClass = AUtilityAIController::StaticClass();
@@ -69,74 +69,91 @@ ACombatEnemy::ACombatEnemy()
 
 void ACombatEnemy::DoAIComboAttack()
 {
-	// ignore if we're already playing an attack animation
 	if (bIsAttacking)
 	{
 		return;
 	}
 
-	// raise the attacking flag
+	if (!ComboAttackMontage)
+	{
+		OnAttackCompleted.ExecuteIfBound();
+		return;
+	}
+
 	bIsAttacking = true;
-
-	// choose how many times we're going to attack
-	TargetComboCount = FMath::RandRange(1, ComboSectionNames.Num() - 1);
-
-	// reset the attack counter
+	TargetComboCount = FMath::RandRange(1, FMath::Max(1, ComboSectionNames.Num() - 1));
 	CurrentComboAttack = 0;
 
-	// play the attack montage
-	if (UAnimInstance* AnimInstance = GetMesh()->GetAnimInstance())
+	UAnimInstance* AnimInstance = GetMesh() ? GetMesh()->GetAnimInstance() : nullptr;
+	if (AnimInstance)
 	{
 		const float MontageLength = AnimInstance->Montage_Play(ComboAttackMontage, 1.0f, EMontagePlayReturnType::MontageLength, 0.0f, true);
-
-		// subscribe to montage completed and interrupted events
 		if (MontageLength > 0.0f)
 		{
-			// set the end delegate for the montage
+			FOnMontageEnded OnAttackMontageEnded;
+			OnAttackMontageEnded.BindUObject(this, &ACombatEnemy::AttackMontageEnded, ++AttackGeneration);
 			AnimInstance->Montage_SetEndDelegate(OnAttackMontageEnded, ComboAttackMontage);
-
-			// begin continuous damage detection for the full attack window
 			DamageDetection->StartDetection(MeleeDamage);
+			return;
 		}
 	}
+
+	bIsAttacking = false;
+	OnAttackCompleted.ExecuteIfBound();
 }
 
 void ACombatEnemy::DoAIChargedAttack()
 {
-	// ignore if we're already playing an attack animation
 	if (bIsAttacking)
 	{
 		return;
 	}
 
-	// raise the attacking flag
+	if (!ChargedAttackMontage)
+	{
+		OnAttackCompleted.ExecuteIfBound();
+		return;
+	}
+
 	bIsAttacking = true;
-
-	// choose how many loops are we going to charge for
 	TargetChargeLoops = FMath::RandRange(MinChargeLoops, MaxChargeLoops);
-
-	// reset the charge loop counter
 	CurrentChargeLoop = 0;
 
-	// play the attack montage
-	if (UAnimInstance* AnimInstance = GetMesh()->GetAnimInstance())
+	UAnimInstance* AnimInstance = GetMesh() ? GetMesh()->GetAnimInstance() : nullptr;
+	if (AnimInstance)
 	{
 		const float MontageLength = AnimInstance->Montage_Play(ChargedAttackMontage, 1.0f, EMontagePlayReturnType::MontageLength, 0.0f, true);
-
-		// subscribe to montage completed and interrupted events
 		if (MontageLength > 0.0f)
 		{
-			// set the end delegate for the montage
+			FOnMontageEnded OnAttackMontageEnded;
+			OnAttackMontageEnded.BindUObject(this, &ACombatEnemy::AttackMontageEnded, ++AttackGeneration);
 			AnimInstance->Montage_SetEndDelegate(OnAttackMontageEnded, ChargedAttackMontage);
-
-			// begin continuous damage detection for the full attack window
 			DamageDetection->StartDetection(MeleeDamage);
+			return;
 		}
+	}
+
+	bIsAttacking = false;
+	OnAttackCompleted.ExecuteIfBound();
+}
+
+void ACombatEnemy::CancelAIInteractionAttack()
+{
+	if (!bIsAttacking) return;
+	// A queued montage completion must not close a newer swing's damage window.
+	++AttackGeneration;
+	bIsAttacking = false;
+	if (DamageDetection) DamageDetection->StopDetection();
+	if (UAnimInstance* AnimInstance = GetMesh() ? GetMesh()->GetAnimInstance() : nullptr)
+	{
+		if (ComboAttackMontage) AnimInstance->Montage_Stop(0.f, ComboAttackMontage);
+		if (ChargedAttackMontage) AnimInstance->Montage_Stop(0.f, ChargedAttackMontage);
 	}
 }
 
-void ACombatEnemy::AttackMontageEnded(UAnimMontage* Montage, bool bInterrupted)
+void ACombatEnemy::AttackMontageEnded(UAnimMontage* Montage, bool bInterrupted, uint32 Generation)
 {
+	if (Generation != AttackGeneration) return;
 	// reset the attacking flag
 	bIsAttacking = false;
 
@@ -176,7 +193,7 @@ void ACombatEnemy::DoAttackTrace(FName DamageSourceBone)
 	{
 		for (const FHitResult& CurrentHit : OutHits)
 		{
-			if (CurrentHit.GetActor()->ActorHasTag(FName("Player")))
+			if (FactionHelpers::CanDamagePawn(this, CurrentHit.GetActor()) && CurrentHit.GetActor()->ActorHasTag(FName("Player")))
 			{
 				if (ICombatDamageable* Damageable = Cast<ICombatDamageable>(CurrentHit.GetActor()))
 				{
@@ -194,7 +211,7 @@ void ACombatEnemy::CheckCombo()
 	++CurrentComboAttack;
 
 	// do we still have attacks to play in this string?
-	if (CurrentComboAttack < TargetComboCount)
+	if (CurrentComboAttack < TargetComboCount && ComboSectionNames.IsValidIndex(CurrentComboAttack))
 	{
 		// jump to the next attack section
 		if (UAnimInstance* AnimInstance = GetMesh()->GetAnimInstance())
@@ -260,6 +277,12 @@ void ACombatEnemy::HandleDeath()
 	// Mark as dead for AI perception and narrative systems
 	Tags.Add(FName("Dead"));
 	Tags.Add(FName("Status.Dead"));
+	DamageDetection->StopDetection();
+	if (AUtilityAIController* AI = Cast<AUtilityAIController>(GetController()))
+	{
+		if (AI->UtilityComp) AI->UtilityComp->StopCurrentAction();
+		if (AI->CognitionComp) AI->CognitionComp->ResetPendingRequests();
+	}
 	
 	// ✅ REPORT TO NARRATIVE DIRECTOR
 	if (UWorld* World = GetWorld())
@@ -413,13 +436,12 @@ void ACombatEnemy::BeginPlay()
 				FTimerHandle ProfileTimerHandle;
 				GetWorld()->GetTimerManager().SetTimer(
 					ProfileTimerHandle,
-					[this, AICon]()
+					FTimerDelegate::CreateWeakLambda(this, [this]()
 					{
-						if (NPCDefinition)
-						{
-							NPCDefinition->ApplyDefinition(AICon);
-						}
-					},
+						auto* CurrentAI = Cast<AAIController>(GetController());
+						if (CurrentAI && NPCDefinition && !ActorHasTag("Dead"))
+							NPCDefinition->ApplyDefinition(CurrentAI);
+					}),
 					0.1f,
 					false
 				);

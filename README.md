@@ -5,7 +5,7 @@
 **UE5-Based LLM-Utility AI Hybrid Architecture**  
 *Stanford Agent Logic (Brain) + Utility AI (Body)*
 
-[![Unreal Engine](https://img.shields.io/badge/Unreal%20Engine-5.3+-blue.svg)](https://www.unrealengine.com/)
+[![Unreal Engine](https://img.shields.io/badge/Unreal%20Engine-5.9-blue.svg)](https://www.unrealengine.com/)
 [![License](https://img.shields.io/badge/License-Limited-red.svg)](LICENSE)
 [![Documentation](https://img.shields.io/badge/knowledge-base-blue.svg)](docs/README.md)
 
@@ -134,8 +134,8 @@ Built for Game Designers, not just Programmers.
 
 ### Requirements
 
-- **Unreal Engine**: 5.3 or higher
-- **Compiler**: Visual Studio 2022 (Windows) / Xcode (Mac)
+- **Unreal Engine**: 5.9 (StateTree and GameplayStateTree enabled, Blueprint Assist optional)
+- **Compiler**: Visual Studio 2022 17.14 with MSVC 14.44 and Windows SDK 10.0.26100 (Win64)
 - **LLM API**: OpenAI / Ollama / Custom Endpoint
 
 ### Installation Steps
@@ -155,15 +155,11 @@ Built for Game Designers, not just Programmers.
    ./GenerateProjectFiles.sh
    ```
 
-3. **Configure LLM API**
-   
-   Edit `Config/DefaultGame.ini`:
-   ```ini
-   [/Script/AINPC.LLMCommunicator]
-   APIEndpoint=http://localhost:11434/api/generate
-   ModelName=llama2
-   APIKey=your_api_key_here
-   ```
+3. **Optional model setup**
+
+   The simulation works offline. For local development, set the editor process environment variable
+   `DEEPSEEK_API_KEY` to enable DeepSeek V4.1 Flash. Use `-NoAINPCLLM` to force offline mode.
+   Keep credentials out of project files. See the [configuration guide](docs/guides/LLM_Config_Guide.md).
 
 4. **Compile and Run**
    - Open `AINPC.sln`

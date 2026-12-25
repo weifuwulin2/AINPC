@@ -24,6 +24,9 @@ public:
 	virtual void Exit_Implementation(AAIController* Controller) override;
 
 protected:
+	// A specialized flee action can supply its perceived attacker after Enter.
+	void SetFleeSource(AActor* Source) { CurrentThreat = Source; }
+
 	// =========================================================
 	// Configuration Parameters
 	// =========================================================

@@ -417,6 +417,12 @@ APawn* AVillageSpawner::SpawnNPCFromTemplate(
 
 	if (UNPCDefinitionComponent* DefComp = SpawnedPawn->FindComponentByClass<UNPCDefinitionComponent>())
 	{
+		// Preserve slot identity when this village is reconstructed, including repeated slots.
+		const FSpawnedPawnList* Existing = SpawnedSlotMap.Find(InstanceSlotID);
+		const FString Identity = FString::Printf(TEXT("%s/%s/%s/%d"),
+			*UWorld::RemovePIEPrefix(GetPathName()), *ScenarioVillageID.ToString(),
+			*InstanceSlotID.ToString(), Existing ? Existing->Pawns.Num() : 0);
+		DefComp->PersistentNPCID = FGuid::NewDeterministicGuid(Identity);
 		DefComp->DefinitionTable = NPCDefinitionTable;
 		DefComp->DefinitionTemplateID = TemplateID;
 		DefComp->bSkipTemplateLoadOnBeginPlay = true;

@@ -48,25 +48,7 @@ void UWorldDirectorSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	}
 
 	// Initialize LLM Service
-	LLMService = NewObject<ULLMCommunicator>(this);
-	FString ConfigApiKey;
-	FString ConfigApiUrl;
-	GConfig->GetString(TEXT("LLM.Settings"), TEXT("ApiKey"), ConfigApiKey, GGameIni);
-	GConfig->GetString(TEXT("LLM.Settings"), TEXT("ApiUrl"), ConfigApiUrl, GGameIni);
-
-	if (ConfigApiKey.IsEmpty())
-	{
-		DIRECTOR_LOG(Warning, TEXT("LLM ApiKey not found in DefaultGame.ini. LLM scene generation disabled."));
-	}
-	else
-	{
-		if (ConfigApiUrl.IsEmpty())
-		{
-			ConfigApiUrl = TEXT("https://api.deepseek.com/chat/completions");
-		}
-		LLMService->Init(ConfigApiKey, ConfigApiUrl);
-		DIRECTOR_LOG(Log, TEXT("LLM Service initialized for WorldDirector."));
-	}
+	LLMService = ULLMCommunicator::CreateConfigured(this);
 
 	// Bind to NarrativeHistory events (for tracking scene completion)
 	if (NarrativeHistory)

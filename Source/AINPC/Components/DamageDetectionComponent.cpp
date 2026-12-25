@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Components/DamageDetectionComponent.h"
+#include "Utilities/FactionHelpers.h"
 
 #include "AINPC.h"
 #include "Variant_Combat/Interfaces/CombatDamageable.h"
@@ -185,7 +186,7 @@ void UDamageDetectionComponent::PerformTraces()
 		for (const FHitResult& Hit : Hits)
 		{
 			AActor* HitActor = Hit.GetActor();
-			if (!HitActor || HitActor == Owner) continue;
+			if (!FactionHelpers::CanDamagePawn(Owner, HitActor)) continue;
 
 			// One damage event per actor per swing
 			TWeakObjectPtr<AActor> WeakHit(HitActor);

@@ -49,6 +49,7 @@ public:
 
 private:
 	// Findings nearest friendly/neutral unit
+	bool IsValidTalkTarget(AAIController* Controller, AActor* Target) const;
 	AActor* FindBestTalkTarget(AAIController* Controller);
 
 	// Build a personality-driven conversation stimulus from NPC's needs, values, and memories

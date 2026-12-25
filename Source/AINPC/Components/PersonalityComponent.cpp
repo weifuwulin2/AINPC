@@ -50,6 +50,8 @@ void UPersonalityComponent::SetPersonalityByID(FName NewPersonalityID)
 
 void UPersonalityComponent::RecalculateWeights()
 {
+	// Possession can apply the profile before component BeginPlay.
+	if (!PsychologyModel) InitializeDefaultPsychologyModel();
 	// ✅ Reduce log noise - only show detailed logs when PersonalityID is set
 	// 减少日志噪音 - 仅在 PersonalityID 已设置时显示详细日志
 	bool bShowDetailedLogs = !PersonalityID.IsNone();
@@ -64,6 +66,7 @@ void UPersonalityComponent::RecalculateWeights()
 	
 	if (!PsychologyModel)
 	{
+		MaslowWeights = FMaslowWeights();
 		AINPC_LOG_ERROR("PsychologyModel is null! Cannot calculate weights.");
 		if (bShowDetailedLogs)
 		{

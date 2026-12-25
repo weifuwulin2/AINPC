@@ -3,24 +3,14 @@
 
 #include "CoreMinimal.h"
 #include "Base/UtilityActionBase.h"
+#include "StateTreeInstanceData.h"
 #include "Action_Attack.generated.h"
 
 class ACombatEnemy;
 
-/** Internal phases of the combat loop driven by Action_Attack. */
-UENUM(BlueprintType)
-enum class ECombatPhase : uint8
-{
-	ChoosingAttack,   // About to launch the next attack
-	Attacking,        // Waiting for attack animation callback (or timeout)
-	Repositioning     // Moving to a strafe / fallback position
-};
+class UStateTree;
 
-/**
- * Attack Action — self-contained combat loop.
- * Drives the cycle: attack → reposition (strafe/fallback) → attack → ...
- * No StateTree required; all sub-behaviour is managed here.
- */
+/** Utility AI owns the lifetime. Each selected action runs its own StateTree instance. */
 UCLASS()
 class AINPC_API UAction_Attack : public UUtilityActionBase
 {
@@ -28,6 +18,22 @@ class AINPC_API UAction_Attack : public UUtilityActionBase
 
 public:
 	UAction_Attack();
+
+	// Capture an authorized target before selection. Never inherit a dialogue focus.
+	bool PrepareTarget(AAIController* Controller);
+	bool HasPreparedTarget() const { return PreparedTarget.IsValid(); }
+	bool IsCombatRunning() const { return bTreeRunning; }
+	FString GetCombatStates();
+
+	UPROPERTY(EditDefaultsOnly, Category="Combat")
+	TSoftObjectPtr<UStateTree> CombatTreeAsset;
+
+private:
+	UPROPERTY(Transient)
+	TObjectPtr<UStateTree> CombatTree;
+	TWeakObjectPtr<AActor> PreparedTarget;
+
+public:
 
 	// -------------------------------------------------------
 	// Combat Loop Configuration
@@ -75,21 +81,34 @@ public:
 	virtual void Execute_Implementation(AAIController* Controller) override;
 	virtual void Exit_Implementation(AAIController* Controller) override;
 
-protected:
-	UPROPERTY()
-	AAIController* OwningController;
+private:
+	friend struct FCombatApproachTask;
+	friend struct FCombatStrikeTask;
+	friend struct FCombatRepositionTask;
+
+	UPROPERTY(Transient)
+	TObjectPtr<AAIController> OwningController;
+
+	UPROPERTY(Transient)
+	FStateTreeInstanceData TreeData;
+
+	TWeakObjectPtr<ACombatEnemy> Fighter;
 
 	// --- Runtime combat state ---
-	ECombatPhase CombatPhase = ECombatPhase::ChoosingAttack;
+	bool bTreeRunning = false;
 	bool bAttackCallbackReceived = false;
-	float PhaseStartTime = 0.0f;
+	double LastTreeTick = 0.0;
 	FVector RepositionTarget = FVector::ZeroVector;
 
 	// --- Helpers ---
-	void LaunchAttack(AAIController* Controller);
+	bool CanStrike() const;
+	bool LaunchAttack(AAIController* Controller);
+	void HandleAttackCompleted();
+	void CancelStrike();
+	bool StartCombat();
+	void StopCombat();
 	void BeginRepositioning(AAIController* Controller);
 	bool HasReachedReposition(AAIController* Controller) const;
-	void ResetCombatState();
 
 	/** Callback when TargetSelectionSubsystem reports the current target is invalid. */
 	UFUNCTION()

@@ -25,6 +25,9 @@ class AINPC_API UEmotionDisplayComponent : public UActorComponent
 {
 	GENERATED_BODY()
 
+	FString LastEmotion;
+	FString LastSpeech;
+
 public:
 	UEmotionDisplayComponent();
 
@@ -127,6 +130,8 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Emotion Display")
 	void UpdateNameplate(const FString& Name, const FString& Personality, const FString& Profession, const FString& Faction);
+
+	void SetNameplateVisible(bool bVisible);
 	
 	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Emotion Display")
 	UTexture2D* GetEmojiTextureForEmotion(const FString& Emotion) const;

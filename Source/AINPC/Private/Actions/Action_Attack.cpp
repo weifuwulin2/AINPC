@@ -2,6 +2,9 @@
 #include "AIController.h"
 #include "GameFramework/Character.h"
 #include "AINPC.h"
+#include "Actions/UtilityCombatTree.h"
+#include "StateTree.h"
+#include "StateTreeExecutionContext.h"
 
 #include "CombatEnemy.h"
 #include "Subsystems/TargetSelectionSubsystem.h"
@@ -10,7 +13,7 @@
 UAction_Attack::UAction_Attack()
 {
 	ActionName = "Attack";
-	OwningController = nullptr;
+	CombatTreeAsset = FSoftObjectPath(TEXT("/Game/AI/ST_UtilityCombat.ST_UtilityCombat"));
 
 	bNeedsTarget = true;
 	TargetContext = ETargetSelectionContext::Combat;
@@ -19,203 +22,156 @@ UAction_Attack::UAction_Attack()
 	TargetConfigOverride.FriendlyReputationThreshold = 45.0f;
 }
 
-// ============================================================
-// Enter
-// ============================================================
+bool UAction_Attack::PrepareTarget(AAIController* Controller)
+{
+	APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
+	auto* System = Pawn && Pawn->GetWorld() ? Pawn->GetWorld()->GetSubsystem<UTargetSelectionSubsystem>() : nullptr;
+	AActor* Next = System && Pawn->IsA<ACombatEnemy>()
+		? System->SelectTarget(Controller, ETargetSelectionContext::Combat, TargetConfigOverride)
+		: nullptr;
+	// UE editor builds compile StateTrees on load, after the editor modules are initialized.
+	if (Next && !CombatTree) CombatTree = CombatTreeAsset.LoadSynchronous();
+	if (Next && (!CombatTree || !CombatTree->IsReadyToRun() || !Cast<UUtilityCombatSchema>(CombatTree->GetSchema())))
+		Next = nullptr;
+	// Scoring a candidate must never interrupt another action's movement or animation.
+	if (bTreeRunning && (PreparedTarget.Get() != Next || Fighter.Get() != Pawn || !Next))
+		StopCombat();
+	PreparedTarget = Next;
+	return PreparedTarget.IsValid();
+}
+
+bool UAction_Attack::StartCombat()
+{
+	if (!OwningController || !PreparedTarget.IsValid() || !CombatTree || !CombatTree->IsReadyToRun()
+		|| !Cast<UUtilityCombatSchema>(CombatTree->GetSchema())) return false;
+
+	Fighter = Cast<ACombatEnemy>(OwningController->GetPawn());
+	if (!Fighter.IsValid()) return false;
+	LastTreeTick = OwningController->GetWorld()->GetTimeSeconds();
+	OwningController->SetFocus(PreparedTarget.Get());
+	FStateTreeExecutionContext Context(*this, *CombatTree, TreeData);
+	bTreeRunning = Context.IsValid() && Context.Start() == EStateTreeRunStatus::Running;
+	return bTreeRunning;
+}
+
+FString UAction_Attack::GetCombatStates()
+{
+	if (!bTreeRunning) return {};
+	FStateTreeReadOnlyExecutionContext Context(this, CombatTree.Get(), TreeData);
+	return Context.GetActiveStateName();
+}
+
+void UAction_Attack::StopCombat()
+{
+	if (bTreeRunning)
+	{
+		bTreeRunning = false;
+		FStateTreeExecutionContext Context(*this, *CombatTree, TreeData);
+		Context.Stop();
+	}
+	CancelStrike();
+	if (OwningController && Fighter.IsValid() && OwningController->GetPawn() == Fighter.Get())
+	{
+		OwningController->StopMovement();
+		if (OwningController->GetFocusActor() == PreparedTarget.Get())
+			OwningController->ClearFocus(EAIFocusPriority::Gameplay);
+	}
+	Fighter.Reset();
+}
 
 void UAction_Attack::Enter_Implementation(AAIController* Controller)
 {
-	Super::Enter_Implementation(Controller); // Sets ActionStartTime + CommitmentStartTime
-
-	if (!Controller)
-	{
-		AINPC_LOG_ERROR("Action_Attack: Controller is null!");
-		return;
-	}
-
+	Super::Enter_Implementation(Controller);
 	OwningController = Controller;
-	ResetCombatState();
-
-	// --- Target selection ---
-	AActor* SelectedTarget = nullptr;
-
-	if (UTargetSelectionSubsystem* TargetSystem = GetWorld()->GetSubsystem<UTargetSelectionSubsystem>())
+	if (!PrepareTarget(Controller) || !StartCombat())
 	{
-		FTargetSelectionConfig Config = TargetConfigOverride;
-		SelectedTarget = TargetSystem->SelectTarget(Controller, TargetContext, Config);
-
-		TargetSystem->OnTargetInvalidated.RemoveDynamic(this, &UAction_Attack::OnTargetInvalidated);
-		TargetSystem->OnTargetInvalidated.AddDynamic(this, &UAction_Attack::OnTargetInvalidated);
-	}
-
-	if (!SelectedTarget)
-	{
-		SelectedTarget = Controller->GetFocusActor();
-	}
-
-	if (!SelectedTarget)
-	{
-		AINPC_LOG_WARNING("Action_Attack: No target found on Enter — action will idle");
+		AINPC_LOG_WARNING("Attack: unable to start combat StateTree");
+		StopCombat();
+		PreparedTarget.Reset();
 		return;
 	}
-
-	Controller->SetFocus(SelectedTarget);
-	AINPC_LOG(Log, "Action_Attack: Entered, target=%s", *SelectedTarget->GetName());
+	auto* System = Controller->GetWorld()->GetSubsystem<UTargetSelectionSubsystem>();
+	System->OnTargetInvalidated.AddUniqueDynamic(this, &UAction_Attack::OnTargetInvalidated);
 }
-
-// ============================================================
-// Execute  (ticked every 0.2 s by UtilityAIComponent)
-// ============================================================
 
 void UAction_Attack::Execute_Implementation(AAIController* Controller)
 {
 	Super::Execute_Implementation(Controller);
-
-	if (!Controller) return;
-
-	// --- Keep target fresh ---
-	AActor* Target = Controller->GetFocusActor();
-	if (!Target)
+	if (!Controller || Controller != OwningController || !PreparedTarget.IsValid()) return;
+	// A new authorized target starts in Approach only if combat won arbitration again.
+	if (!bTreeRunning && !StartCombat())
 	{
-		if (UTargetSelectionSubsystem* TS = GetWorld()->GetSubsystem<UTargetSelectionSubsystem>())
-		{
-			Target = TS->SelectTarget(Controller, TargetContext, TargetConfigOverride);
-			if (Target) Controller->SetFocus(Target);
-		}
-		if (!Target) return;
-	}
-
-	if (!IsValid(Target) || Target->ActorHasTag(FName("Dead")) || Target->ActorHasTag(FName("Status.Dead")))
-	{
-		Controller->ClearFocus(EAIFocusPriority::Gameplay);
+		PreparedTarget.Reset();
 		return;
 	}
+	if (Controller->GetFocusActor() != PreparedTarget.Get()) Controller->SetFocus(PreparedTarget.Get());
 
-	const float Now = Controller->GetWorld()->GetTimeSeconds();
-
-	// --- State machine ---
-	switch (CombatPhase)
+	// Decision intervals depend on LOD. Use elapsed world time, not frame delta.
+	const double Now = Controller->GetWorld()->GetTimeSeconds();
+	const float Delta = FMath::Max(0.0, Now - LastTreeTick);
+	LastTreeTick = Now;
+	FStateTreeExecutionContext Context(*this, *CombatTree, TreeData);
+	if (Context.Tick(Delta) != EStateTreeRunStatus::Running)
 	{
-	case ECombatPhase::ChoosingAttack:
-		LaunchAttack(Controller);
-		CombatPhase = ECombatPhase::Attacking;
-		PhaseStartTime = Now;
-		break;
-
-	case ECombatPhase::Attacking:
-	{
-		const bool bTimedOut = (AttackTimeout > 0.0f) && (Now - PhaseStartTime >= AttackTimeout);
-		if (bAttackCallbackReceived || bTimedOut)
-		{
-			if (bTimedOut && !bAttackCallbackReceived)
-			{
-				AINPC_LOG_WARNING("Action_Attack: Attack timed out — moving to reposition");
-			}
-			bAttackCallbackReceived = false;
-			BeginRepositioning(Controller);
-			CombatPhase = ECombatPhase::Repositioning;
-			PhaseStartTime = Now;
-		}
-		break;
-	}
-
-	case ECombatPhase::Repositioning:
-	{
-		const bool bArrived  = HasReachedReposition(Controller);
-		const bool bTimedOut = (StrafeTimeout > 0.0f) && (Now - PhaseStartTime >= StrafeTimeout);
-		if (bArrived || bTimedOut)
-		{
-			Controller->StopMovement();
-			CombatPhase = ECombatPhase::ChoosingAttack;
-		}
-		break;
-	}
+		bTreeRunning = false;
+		StopCombat();
 	}
 }
-
-// ============================================================
-// Exit
-// ============================================================
 
 void UAction_Attack::Exit_Implementation(AAIController* Controller)
 {
-	Super::Exit_Implementation(Controller);
-
-	// Clean up movement and focus
-	if (Controller)
+	StopCombat();
+	if (OwningController && OwningController->GetWorld())
 	{
-		Controller->StopMovement();
-		Controller->ClearFocus(EAIFocusPriority::Gameplay);
+		if (auto* TS = OwningController->GetWorld()->GetSubsystem<UTargetSelectionSubsystem>())
+			TS->OnTargetInvalidated.RemoveDynamic(this, &UAction_Attack::OnTargetInvalidated);
 	}
-
-	// Unbind attack callback if still bound
-	if (ACombatEnemy* CombatChar = Cast<ACombatEnemy>(Controller ? Controller->GetPawn() : nullptr))
-	{
-		CombatChar->OnAttackCompleted.Unbind();
-	}
-
-	// Unbind target invalidation
-	if (UTargetSelectionSubsystem* TS = GetWorld()->GetSubsystem<UTargetSelectionSubsystem>())
-	{
-		TS->OnTargetInvalidated.RemoveDynamic(this, &UAction_Attack::OnTargetInvalidated);
-	}
-
-	ResetCombatState();
+	PreparedTarget.Reset();
 	OwningController = nullptr;
-
-	AINPC_LOG(Log, "Action_Attack: Exited");
+	Super::Exit_Implementation(Controller);
 }
 
-// ============================================================
-// LaunchAttack
-// ============================================================
-
-void UAction_Attack::LaunchAttack(AAIController* Controller)
+bool UAction_Attack::CanStrike() const
 {
-	ACombatEnemy* CombatChar = Controller ? Cast<ACombatEnemy>(Controller->GetPawn()) : nullptr;
-	if (!IsValid(CombatChar))
-	{
-		// Pawn is not a CombatEnemy — skip attack, move straight to reposition
-		AINPC_LOG_WARNING("Action_Attack: Pawn is not ACombatEnemy, skipping attack");
-		bAttackCallbackReceived = true;
-		return;
-	}
-
-	// Unbind any stale callback first
-	CombatChar->OnAttackCompleted.Unbind();
-
-	CombatChar->OnAttackCompleted.BindLambda(
-		[WeakThis = TWeakObjectPtr<UAction_Attack>(this)]()
-		{
-			if (WeakThis.IsValid())
-			{
-				WeakThis->bAttackCallbackReceived = true;
-				AINPC_LOG(Log, "Action_Attack: OnAttackCompleted received");
-			}
-		}
-	);
-
-	const bool bCharged = FMath::FRand() < FMath::Clamp(ChargedAttackChance, 0.0f, 1.0f);
-	if (bCharged)
-	{
-		CombatChar->DoAIChargedAttack();
-		AINPC_LOG(Log, "Action_Attack: DoAIChargedAttack() fired");
-	}
-	else
-	{
-		CombatChar->DoAIComboAttack();
-		AINPC_LOG(Log, "Action_Attack: DoAIComboAttack() fired");
-	}
+	const ACombatEnemy* Pawn = Fighter.Get();
+	AActor* Target = PreparedTarget.Get();
+	if (!Pawn || !Target || !OwningController) return false;
+	const float Range = Pawn->GetMeleeReach() + Target->GetSimpleCollisionRadius();
+	return Pawn->GetSquaredDistanceTo(Target) <= FMath::Square(Range) && OwningController->LineOfSightTo(Target);
 }
 
-// ============================================================
-// BeginRepositioning
-// ============================================================
+bool UAction_Attack::LaunchAttack(AAIController* Controller)
+{
+	ACombatEnemy* Enemy = Fighter.Get();
+	if (!Enemy || Enemy->IsAttacking() || Enemy->OnAttackCompleted.IsBound()) return false;
+
+	Enemy->OnAttackCompleted.BindUObject(this, &UAction_Attack::HandleAttackCompleted);
+
+	const bool bCharged = FMath::FRand() < FMath::Clamp(ChargedAttackChance, 0.f, 1.f);
+	if (bCharged) Enemy->DoAIChargedAttack();
+	else          Enemy->DoAIComboAttack();
+	return true;
+}
+
+void UAction_Attack::HandleAttackCompleted()
+{
+	bAttackCallbackReceived = true;
+}
+
+void UAction_Attack::CancelStrike()
+{
+	if (ACombatEnemy* Enemy = Fighter.Get(); Enemy && Enemy->OnAttackCompleted.IsBoundToObject(this))
+	{
+		Enemy->OnAttackCompleted.Unbind();
+		Enemy->CancelAIInteractionAttack();
+	}
+	bAttackCallbackReceived = false;
+}
 
 void UAction_Attack::BeginRepositioning(AAIController* Controller)
 {
 	APawn*  Pawn   = Controller ? Controller->GetPawn()        : nullptr;
-	AActor* Target = Controller ? Controller->GetFocusActor()  : nullptr;
+	AActor* Target = PreparedTarget.Get();
 
 	if (!IsValid(Pawn) || !IsValid(Target))
 	{
@@ -273,31 +229,11 @@ bool UAction_Attack::HasReachedReposition(AAIController* Controller) const
 	return false;
 }
 
-// ============================================================
-// ResetCombatState
-// ============================================================
-
-void UAction_Attack::ResetCombatState()
-{
-	CombatPhase             = ECombatPhase::ChoosingAttack;
-	bAttackCallbackReceived = false;
-	PhaseStartTime          = 0.0f;
-	RepositionTarget        = FVector::ZeroVector;
-}
-
-// ============================================================
-// OnTargetInvalidated
-// ============================================================
-
 void UAction_Attack::OnTargetInvalidated(AAIController* Controller, AActor* OldTarget)
 {
-	if (Controller != OwningController) return;
-
-	if (Controller->GetFocusActor() == OldTarget)
+	if (Controller && Controller == OwningController && PreparedTarget.Get() == OldTarget)
 	{
-		AINPC_LOG(Log, "Action_Attack: Target %s invalidated — resetting combat state", *OldTarget->GetName());
-		Controller->ClearFocus(EAIFocusPriority::Gameplay);
-		Controller->StopMovement();
-		ResetCombatState();
+		StopCombat();
+		PreparedTarget.Reset();
 	}
 }

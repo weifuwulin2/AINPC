@@ -81,7 +81,7 @@ void UNarrativeSquadSubsystem::AssignMemberRole(int32 SquadID, AActor* NPC, FStr
 	Squad.MemberRoles.Add(NPC, FName(*RoleDescription));
 	ActorSquadMap.Add(NPC, SquadID);
 
-	NARRATIVE_LOG(Error, TEXT("🛑 [NarrativeSquad] ASSIGNED ROLE: '%s' to Actor '%s' (Squad %d)"), 
+	NARRATIVE_LOG(Log, TEXT("[NarrativeSquad] Assigned role: '%s' to Actor '%s' (Squad %d)"),
 		*RoleDescription, *NPC->GetName(), SquadID);
 	
 	// Mark as In-Scene (Suppresses Hostility)
@@ -132,6 +132,14 @@ void UNarrativeSquadSubsystem::AssignMemberRole(int32 SquadID, AActor* NPC, FStr
 	}
 }
 
+FName UNarrativeSquadSubsystem::GetMemberRole(AActor* NPC) const
+{
+	if (const int32* Id = ActorSquadMap.Find(NPC))
+		if (const auto* Squad = ActiveSquads.Find(*Id))
+			return Squad->MemberRoles.FindRef(NPC);
+	return NAME_None;
+}
+
 FString UNarrativeSquadSubsystem::GetMemberContext(AActor* NPC) const
 {
 	if (const int32* SquadIDPtr = ActorSquadMap.Find(NPC))
@@ -175,7 +183,7 @@ void UNarrativeSquadSubsystem::AssignRolesToArea(int32 SquadID, FVector Origin, 
 
 void UNarrativeSquadSubsystem::OnNarrativeEventRecorded(const FNarrativeEvent& Event)
 {
-	NARRATIVE_LOG(Error, TEXT("🛑 [NarrativeSquad] w '%s'. Tags: %d"), *Event.Description, Event.Tags.Num());
+	NARRATIVE_LOG(Verbose, TEXT("[NarrativeSquad] Received '%s'. Tags: %d"), *Event.Description, Event.Tags.Num());
 	
 	// Removed CleanupInvalidActors() here as it prevents processing Death events for PendingKill actors.
 	// CleanupInvalidActors();

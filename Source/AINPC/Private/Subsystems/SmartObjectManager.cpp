@@ -57,7 +57,7 @@ AActor* USmartObjectManager::FindBestSmartObject(AActor* RequestingActor, FGamep
 	if (!List || List->Objects.Num() == 0) return nullptr;
 
 	AActor* BestCandidate = nullptr;
-	float BestDistSq = (SearchRadius > 0.0f) ? (SearchRadius * SearchRadius) : MAX_flt;
+	double BestDistSq = (SearchRadius > 0.0f) ? (SearchRadius * SearchRadius) : MAX_flt;
 
 	FVector Origin = RequestingActor->GetActorLocation();
 
@@ -77,7 +77,7 @@ AActor* USmartObjectManager::FindBestSmartObject(AActor* RequestingActor, FGamep
 		USmartObjectComponent* SmartComp = Candidate->FindComponentByClass<USmartObjectComponent>();
 		if (SmartComp)
 		{
-			if (!SmartComp->HasAvailableSlot())
+			if (SmartComp->Semantics.SocialTag != ActivityTag || !SmartComp->HasAvailableSlot())
 			{
 				// All slots occupied, skip this object
 				continue;
@@ -95,8 +95,11 @@ AActor* USmartObjectManager::FindBestSmartObject(AActor* RequestingActor, FGamep
 			}
 		}
 
-		// 2. Distance Check
-		float DistSq = FVector::DistSquared(Origin, Candidate->GetActorLocation());
+		// A large prop's origin can be far from its closest usable interaction point.
+		double DistSq = SmartComp ? TNumericLimits<double>::Max() : FVector::DistSquared(Origin, Candidate->GetActorLocation());
+		for (int32 Slot = 0; SmartComp && Slot < SmartComp->GetNumSlots(); ++Slot)
+			if (!SmartComp->GetSlotReserver(Slot))
+				DistSq = FMath::Min(DistSq, FVector::DistSquared(Origin, SmartComp->GetInteractionLocation(Slot)));
 		if (DistSq < BestDistSq)
 		{
 			BestDistSq = DistSq;

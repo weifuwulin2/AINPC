@@ -126,6 +126,12 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "NPC Profile | Modular")
 	FName GetNameID() const { return NameID; }
 
+	// Runtime identity is independent of the randomly chosen name table row.
+	UPROPERTY(VisibleInstanceOnly, BlueprintReadOnly, SaveGame, Category = "NPC|Identity")
+	FGuid PersistentNPCID;
+
+	FGuid GetOrCreateNPCID();
+
 	UFUNCTION(BlueprintCallable, Category = "NPC Profile | Modular")
 	void SetNameIDOverride(FName InNameID);
     

@@ -3,6 +3,8 @@
 #include "Components/CombatStatsComponent.h"
 #include "Components/NPCDefinitionComponent.h"
 #include "AINPC.h"
+#include "Subsystems/EventBusSubsystem.h"
+#include "Subsystems/TargetSelectionSubsystem.h"
 
 UCombatStatsComponent::UCombatStatsComponent()
 {
@@ -89,7 +91,7 @@ void UCombatStatsComponent::ResetHealth()
 
 float UCombatStatsComponent::ReceiveDamage(float RawDamage, AActor* DamageCauser)
 {
-	if (!IsAlive()) return 0.0f;
+	if (!IsAlive() || !FMath::IsFinite(RawDamage)) return 0.0f;
 
 	const float Resistance   = FMath::Clamp(BaseStats.DamageResistance, 0.0f, 0.99f);
 	const float ActualDamage = RawDamage * (1.0f - Resistance);
@@ -106,10 +108,18 @@ float UCombatStatsComponent::ReceiveDamage(float RawDamage, AActor* DamageCauser
 		Resistance * 100.f,
 		CurrentHealth, BaseStats.MaxHealth);
 
+	const bool bFatal = CurrentHealth <= 0.f;
+	AActor* Victim = GetOwner();
+	UWorld* World = GetWorld();
+	auto* Bus = World ? World->GetSubsystem<UEventBusSubsystem>() : nullptr;
+	if (Bus) Bus->BroadcastDamageEvent(DamageCauser, Victim, -Delta);
 	OnHealthChanged.Broadcast(CurrentHealth, BaseStats.MaxHealth, Delta);
 
-	if (CurrentHealth <= 0.0f)
+	if (bFatal)
 	{
+		if (Bus) Bus->BroadcastDeathEvent(Victim, DamageCauser);
+		if (auto* Targets = World ? World->GetSubsystem<UTargetSelectionSubsystem>() : nullptr)
+			Targets->NotifyTargetDied(Victim);
 		COMBAT_LOG(Log, TEXT("'%s' died. Killer: %s"),
 			*GetOwner()->GetName(),
 			DamageCauser ? *DamageCauser->GetName() : TEXT("None"));

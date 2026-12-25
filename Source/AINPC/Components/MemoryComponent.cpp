@@ -1,6 +1,4 @@
 #include "Components/MemoryComponent.h"
-#include "Components/MemoryComponent.h"
-#include "Social/SocialGameplayTags.h" // ✅ Use Canonical Tags
 #include "Social/SocialGameplayTags.h"
 #include "AINPC.h"
 
@@ -195,24 +193,16 @@ FString UMemoryComponent::GetTopMemoriesAsString(int32 Limit)
 
 void UMemoryComponent::ConsolidateMemories(const TArray<FString>& NewInsights)
 {
-	// 1. In a real system, you might archive old memories here.
-	// For now, we simply ADD the insights as new, high-importance memories.
-	
-	MEMORY_LOG(Log, "Consolidating %d Insights...", NewInsights.Num());
-	
+	const int32 Capacity = FMath::Max(1, MaxMemorySize);
 	for (const FString& Insight : NewInsights)
 	{
-		FMemoryItem NewItem;
-		NewItem.Description = FString::Printf(TEXT("[REFLECTION] %s"), *Insight);
-		NewItem.Timestamp = FDateTime::Now();
-		NewItem.ImportanceScore = 10.0f; // Insights are very important
-		// Could add a "Reflection" tag here
-		
-		MemoryStream.Add(NewItem);
+		if (Insight.IsEmpty() || MemoryStream.Num() >= Capacity) break;
+		FMemoryItem& Item = MemoryStream.AddDefaulted_GetRef();
+		Item.Description = TEXT("[REFLECTION] ") + Insight.Left(512);
+		Item.GameTimeSeconds = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.f;
+		Item.ImportanceScore = 10.f;
+		Item.bIsReflection = true;
 	}
-	
-	// Optional: Clear low-importance short-term memories?
-	// MemoryStream.RemoveAll(...)
 }
 
 // ============================================
@@ -265,35 +255,40 @@ float UMemoryComponent::CalculateRelevanceScore(const FMemoryItem& Item, float C
 	return Item.ImportanceScore * TimeFactor;
 }
 
+FString UMemoryComponent::BuildSnapshot(TSet<FGuid>& OutIds, int32 Limit) const
+{
+	OutIds.Reset();
+	FString Result;
+	for (const auto& Item : MemoryStream)
+	{
+		if (OutIds.Num() >= Limit) break;
+		if (Item.bIsReflection) continue;
+		OutIds.Add(Item.MemoryId);
+		Result += FString::Printf(TEXT("- [Imp:%.1f] %s\n"), Item.ImportanceScore, *Item.Description);
+	}
+	return Result;
+}
+
+void UMemoryComponent::ApplySnapshot(const TSet<FGuid>& Ids, const TArray<FString>& Insights)
+{
+	if (Insights.IsEmpty() || Ids.IsEmpty()) return;
+	const int32 Removed = MemoryStream.RemoveAll([&Ids](const FMemoryItem& Item) {
+		return Ids.Contains(Item.MemoryId);
+	});
+	if (Removed > 0) ConsolidateMemories(Insights);
+}
+
 void UMemoryComponent::CleanupOldMemories()
 {
-	if (MemoryStream.Num() < MaxMemorySize)
-	{
-		return;
-	}
-	
-	// ✅ Instead of brute-force deletion, trigger Dreaming for consolidation
-	// This will broadcast to CognitionComponent which will:
-	// 1. Call GetAllRecentMemoriesAsString()
-	// 2. Send to LLM for analysis
-	// 3. Call ConsolidateMemories() with insights
-	// 4. Call ClearShortTermMemories()
-	
-	MEMORY_LOG(Warning, "🧠 Memory full (%d/%d)! Triggering Dream consolidation...", MemoryStream.Num(), MaxMemorySize);
-	OnDreamingNeeded.Broadcast();
+	const int32 Capacity = FMath::Max(1, MaxMemorySize);
+	if (MemoryStream.Num() > Capacity)
+		MemoryStream.RemoveAt(0, MemoryStream.Num() - Capacity, EAllowShrinking::No);
+	if (MemoryStream.Num() == Capacity) OnDreamingNeeded.Broadcast();
 }
 
 void UMemoryComponent::ClearShortTermMemories()
 {
-	// Keep only high-importance consolidated memories (REFLECTION)
-	int32 OldCount = MemoryStream.Num();
-	
-	MemoryStream.RemoveAll([](const FMemoryItem& Item) {
-		// Keep if it's a reflection/insight (high importance long-term memory)
-		return !Item.Description.Contains(TEXT("[REFLECTION]"));
-	});
-	
-	MEMORY_LOG(Log, "Cleared short-term memories: %d -> %d", OldCount, MemoryStream.Num());
+	MemoryStream.RemoveAll([](const FMemoryItem& Item) { return !Item.bIsReflection; });
 }
 
 void UMemoryComponent::MarkMemoriesResolvedForActor(const FString& ActorName)

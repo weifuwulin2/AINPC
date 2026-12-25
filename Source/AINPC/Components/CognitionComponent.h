@@ -21,12 +21,17 @@ class AINPC_API UCognitionComponent : public UActorComponent
 {
 	GENERATED_BODY()
 
-public:    
+public:
+	bool IsDialogueOnline() const { return bEnableReasoning && LLMService != nullptr; }
 	UCognitionComponent();
 
 	virtual void BeginPlay() override;
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
-	virtual void BeginDestroy() override; // ✅ P3 Fix: Timer cleanup
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	void ResetPendingRequests();
+	void ProcessSpeech(AActor* Speaker, const FString& Description, float Priority);
+	void StartConversation(AActor* Listener, const FString& Description);
+	bool CanDeliverSpeechTo(AActor* Actor) const { return Actor && SpeechRecipient.Get() == Actor; }
 
 	// --- 外部接口 ---
     
@@ -119,14 +124,33 @@ protected:
 
 	
 	// 内部回调：处理 LLMCommunicator 返回的原始结果
-	void OnLLMReply(bool bSuccess, const FMentalState& NewState);
+	struct FReplyContext
+	{
+		uint64 Sequence;
+		TWeakObjectPtr<APawn> Pawn;
+		TWeakObjectPtr<AActor> Recipient;
+		FString RecipientName;
+		double Expiration;
+		bool bConversation = false;
+		bool bDirectSpeech = false;
+	};
+	void DeliverConversation(const FMentalState& NewState, const FReplyContext& Request);
+	double ConversationUntil = 0.;
+	int32 ConversationPriority = 0;
+	void OnLLMReply(bool bSuccess, const FMentalState& NewState, FReplyContext Request);
+	uint64 LatestSequence = 0;
 
 	/** Publish a social impact event (from LLM SocialImpact field) to the EventBus. */
-	void PublishSocialImpactEvent(const FSocialImpact& Impact);
+	void PublishSocialImpactEvent(const FSocialImpact& Impact, const FReplyContext& Request);
 
 private:
+	friend class FAINPCReplyTest;
+	friend class FAINPCDreamTest;
 	// 专门的回调：处理总结结果
-	void OnDreamingAnalysisComplete(bool bSuccess, const FString& RawResponse);
+	void OnDreamingAnalysisComplete(bool bSuccess, const FString& RawResponse, uint64 Generation);
+	uint64 RequestGeneration = 0;
+	TSet<FGuid> DreamSnapshot;
+	double NextDreamTime = 0.;
 
 	// 重试定时器 / Retry timer
 	FTimerHandle RetryStimulusTimerHandle;
@@ -137,7 +161,12 @@ private:
 		FString Description;
 		float Priority;
 		bool bForceImmediate;
+		TWeakObjectPtr<AActor> Recipient;
+		bool bDirectSpeech;
+		bool bConversation = false;
 	};
+	void ProcessPending(const FPendingCognitionStimulus& Stimulus);
+	TWeakObjectPtr<AActor> SpeechRecipient;
 	TOptional<FPendingCognitionStimulus> PendingStimulusBuffer;
 	FTimerHandle PendingStimulusFlushTimer;
 
@@ -149,7 +178,7 @@ private:
 
 	// --- Refactor Helpers ---
 	bool CheckAmygdalaHijack(const FString& SituationDescription);
-	bool IsDataReady(const FString& PersonalityID, const FString& FactionStr, const FString& SituationDescription);
+	bool IsDataReady(const FString& PersonalityID, const FString& FactionStr, const FPendingCognitionStimulus& Stimulus);
 	
 	FString BuildIdentityBlock(const FString& RoleDesc, const FString& PersonalityID, const FString& FactionStr, bool bFullDetail);
 	FString BuildWorldviewBlock(const FString& FactionStr, const FString& SituationDescription);
@@ -158,6 +187,9 @@ private:
 
 	// ✅ Async Target Selection Support
 	TMap<FString, FString> CachedTargetSuggestions; // Context -> TargetName
+	TMap<FString, double> LastTargetRequestTimes; // Context -> world time of last request
+	static constexpr double MinTargetRequestInterval = 15.0;
+
 	TSet<FString> PendingTargetRequests;            // Contexts currently being queried
 	void OnTargetSuggestionReceived(bool bSuccess, const FString& Response, FString Context);
 };

@@ -3,6 +3,7 @@
 #include "Components/NPCDefinitionComponent.h"
 #include "Social/FactionSubsystem.h"
 #include "AIController.h"
+#include "Controller/UtilityAIController.h"
 #include "GameFramework/Controller.h"
 #include "GameFramework/Pawn.h"
 
@@ -127,6 +128,18 @@ namespace FactionHelpers
 			if (C->GetPawn() && C->GetPawn()->ActorHasTag(Tag)) return true;
 		}
 		return false;
+	}
+
+	bool CanDamagePawn(AActor* Source, AActor* Target)
+	{
+		if (!IsValid(Source) || !IsValid(Target) || Source == Target ||
+			Source->ActorHasTag("Dead") || Source->ActorHasTag("Status.Dead") ||
+			Target->ActorHasTag("Dead") || Target->ActorHasTag("Status.Dead")) return false;
+		const APawn* Pawn = Cast<APawn>(Source);
+		if (!Pawn || !Cast<AUtilityAIController>(Pawn->GetController()) || !Target->IsA<APawn>())
+			return true; // Preserve player input, environmental damage and destructibles.
+		auto* Rep = Pawn->FindComponentByClass<UFactionReputationComponent>();
+		return (!Rep || Rep->EvaluateCombatPolicy(Source, Target)) && AreActorsHostile(Source, Target);
 	}
 
 	bool AreActorsHostile(AActor* ActorA, AActor* ActorB)

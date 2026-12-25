@@ -26,7 +26,7 @@ struct FEventSubscription
 
 	/** Unique ID for this subscription */
 	UPROPERTY()
-	FGuid SubscriptionId;
+	FGuid SubscriptionId{};
 
 	/** Filter tags - only events matching these tags will be delivered */
 	UPROPERTY()
@@ -42,11 +42,6 @@ struct FEventSubscription
 	/** Minimum priority level to receive (filters out low-priority events) */
 	EEventPriority MinPriority = EEventPriority::Deferred;
 
-	FEventSubscription()
-		: SubscriptionId(FGuid::NewGuid())
-		, MinPriority(EEventPriority::Deferred)
-	{
-	}
 };
 
 /**

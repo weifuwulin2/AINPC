@@ -1,12 +1,17 @@
 #include "Actions/Action_SmartObject.h"
 #include "Social/SocialGameplayTags.h"
 #include "Controller/UtilityAIController.h"
+#include "Components/UtilityAIComponent.h"
+#include "UtilityAI/UNPCMentalState.h"
 #include "Components/SensoryComponent.h"
 #include "Components/SmartObjectComponent.h"
 #include "Subsystems/SmartObjectManager.h"
 #include "Navigation/PathFollowingComponent.h"
 #include "NavigationSystem.h"
 #include "AINPC.h"
+#include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
+#include "GameFramework/Character.h"
 
 // Helper: Project a location to the NavMesh
 static FVector ProjectToNavMesh(UWorld* World, const FVector& Location, float QueryExtent = 500.0f)
@@ -18,7 +23,7 @@ static FVector ProjectToNavMesh(UWorld* World, const FVector& Location, float Qu
 
 	FNavLocation NavLocation;
 	const FVector QueryExtentVec(QueryExtent, QueryExtent, QueryExtent);
-	
+
 	if (NavSys->ProjectPointToNavigation(Location, NavLocation, QueryExtentVec))
 	{
 		return NavLocation.Location;
@@ -36,481 +41,306 @@ static FVector ProjectToNavMesh(UWorld* World, const FVector& Location, float Qu
 	return Location;
 }
 
-void UAction_SmartObject::Enter_Implementation(AAIController* Controller)
+float UAction_SmartObject::CalculateScore(UNPCMentalState* State, AAIController* Controller, bool bLogDebug)
 {
-	// ✅ Call base class to set ActionStartTime and CommitmentStartTime
-	Super::Enter_Implementation(Controller);
+	if (!Controller || !Controller->GetWorld() || Controller->GetWorld()->GetTimeSeconds() < PathRetryAfter) return 0.f;
 
-	if (!Controller) return;
+	if (CanEnterAction.IsBound() && !CanEnterAction.Execute()) return 0.f;
 
-	TargetSmartObject = nullptr;
-	bIsInteracting = false;
-	ReservedSlotIndex = -1;
-
-	// ✅ Reset Retry Counters
-	LastMoveRetryTime = -100.0f;
-	MoveRetryCount = 0;
-
-	// 1. Get SmartObject Manager
-	USmartObjectManager* SmartObjectMgr = nullptr;
-	if (UWorld* World = Controller->GetWorld())
+	// A long scheduled window should not keep sending a rested or full resident
+	// back to the same station. Existing interactions retain their own exit conditions.
+	const AUtilityAIController* UtilityController = Cast<AUtilityAIController>(Controller);
+	if (UtilityController
+		&& UtilityController->bEvaluateResidentNeeds
+		&& State
+		&& UtilityController->UtilityComp
+		&& UtilityController->UtilityComp->CurrentAction != this
+		&& ActivityTag.IsValid())
 	{
-		SmartObjectMgr = World->GetSubsystem<USmartObjectManager>();
+		const bool bIsRest = ActivityTag.MatchesTag(AINPCTags::Interaction_Rest);
+		const bool bIsEat = ActivityTag.MatchesTag(AINPCTags::Interaction_Eat);
+		if (bIsRest && State->Fatigue < .15f) return 0.f;
+		if (bIsEat && State->Hunger < .2f) return 0.f;
 	}
 
-	if (!SmartObjectMgr) 
+	if (bRequiresResource && !HasResourceClaim() && Phase != ESmartInteractionPhase::Committed &&
+		(!CanReserveResource.IsBound() || !CanReserveResource.Execute())) return 0.f;
+	return Super::CalculateScore(State, Controller, bLogDebug);
+}
+
+static constexpr float SmartObjectSearchRadius = 5000.f;
+static constexpr float SmartObjectSearchRadiusResident = 12000.f;
+
+bool UAction_SmartObject::OwnsReservation(AAIController* Controller) const
+{
+	APawn* Pawn = ReservedPawn.Get();
+	if (!Controller || !Pawn || Pawn != Controller->GetPawn() || !IsValid(TargetSmartObject)
+		|| Pawn->ActorHasTag("Dead") || Pawn->ActorHasTag("Status.Dead")) return false;
+	if (ReservedSlotIndex != INDEX_NONE)
 	{
-		AINPC_LOG_ERROR("SmartObjectManager not found!");
-		return;
+		auto* Smart = TargetSmartObject->FindComponentByClass<USmartObjectComponent>();
+		return Smart && Smart->Semantics.SocialTag == SmartObjectTag && Smart->GetSlotReserver(ReservedSlotIndex) == Pawn;
 	}
+	auto* Manager = Controller->GetWorld()->GetSubsystem<USmartObjectManager>();
+	return Manager && Manager->GetReserver(TargetSmartObject) == Pawn;
+}
 
-	// 2. Find Best Object matching our Configured Tag
-	if (!SmartObjectTag.IsValid())
+bool UAction_SmartObject::IsAtReservedSlot(AAIController* Controller) const
+{
+	if (!OwnsReservation(Controller) || Controller->GetMoveStatus() != EPathFollowingStatus::Idle) return false;
+	// Validate against the authored slot, not its potentially distant NavMesh projection.
+	const auto* Smart = TargetSmartObject->FindComponentByClass<USmartObjectComponent>();
+	const FVector Slot = Smart ? Smart->GetInteractionLocation(ReservedSlotIndex) : TargetSmartObject->GetActorLocation();
+	const FVector Here = ReservedPawn->GetActorLocation();
+	return FVector::DistSquaredXY(Here, Slot) < FMath::Square(200.f) && FMath::Abs(Here.Z - Slot.Z) < 170.f;
+}
+
+static UAnimInstance* InteractionAnim(APawn* Pawn)
+{
+	auto* Character = Cast<ACharacter>(Pawn);
+	return Character && Character->GetMesh() ? Character->GetMesh()->GetAnimInstance() : nullptr;
+}
+
+bool UAction_SmartObject::BeginReservation(AAIController* Controller)
+{
+	if (!Controller || !Controller->GetPawn() || !Controller->GetWorld()) return false;
+	if (!SmartObjectTag.IsValid()) return false;
+
+	USmartObjectManager* Mgr = Controller->GetWorld()->GetSubsystem<USmartObjectManager>();
+	if (!Mgr) return false;
+
+	if (CanEnterAction.IsBound() && !CanEnterAction.Execute()) return false;
+	const AUtilityAIController* UC = Cast<AUtilityAIController>(Controller);
+	const bool bResident = UC && UC->bEvaluateResidentNeeds;
+	TargetSmartObject = Mgr->FindBestSmartObject(
+		Controller->GetPawn(), SmartObjectTag,
+		bResident ? SmartObjectSearchRadiusResident : SmartObjectSearchRadius);
+	if (!TargetSmartObject) return false;
+
+	ReservedPawn = Controller->GetPawn();
+	LastMoveLocation = ReservedPawn->GetActorLocation();
+	LastMoveRetryTime = Controller->GetWorld()->GetTimeSeconds();
+
+	if (USmartObjectComponent* SmartComp =
+			TargetSmartObject->FindComponentByClass<USmartObjectComponent>())
 	{
-		AINPC_LOG_ERROR("SmartObjectTag is empty! Check DataTable.");
-		return;
-	}
-
-	// Use Manager to find object with available slot
-	// ✅ Limit search radius to 50m to avoid assigning SmartObjects outside NavMesh range
-	const float MaxSmartObjectSearchRadius = 5000.0f; // 50 meters
-	TargetSmartObject = SmartObjectMgr->FindBestSmartObject(Controller->GetPawn(), SmartObjectTag, MaxSmartObjectSearchRadius);
-
-	if (TargetSmartObject)
-	{
-		// 3. ✅ NEW: Try Reserve a SLOT (not the whole object)
-		USmartObjectComponent* SmartComp = TargetSmartObject->FindComponentByClass<USmartObjectComponent>();
-		if (SmartComp)
+		ReservedSlotIndex = SmartComp->TryReserveSlot(Controller->GetPawn());
+		if (ReservedSlotIndex < 0)
 		{
-			ReservedSlotIndex = SmartComp->TryReserveSlot(Controller->GetPawn());
-			if (ReservedSlotIndex >= 0)
-			{
-				ReservedResource = TargetSmartObject;
-				AINPC_LOG(Log, "[%s] Reserved Slot %d on %s", *ActionName, ReservedSlotIndex, *ReservedResource->GetName());
-				
-				// 4. Move to the reserved slot location (PROJECT TO NAVMESH)
-				FVector TargetLoc = SmartComp->GetInteractionLocation(ReservedSlotIndex);
-				TargetLoc = ProjectToNavMesh(Controller->GetWorld(), TargetLoc);
-				
-				Controller->MoveToLocation(TargetLoc, 100.0f, true, true, true);
-				AINPC_LOG(Log, "[%s] Moving to Slot %d at: %s", *ActionName, ReservedSlotIndex, *TargetLoc.ToString());
-				
-				// Initialize MoveRetryTime
-				LastMoveRetryTime = Controller->GetWorld()->GetTimeSeconds();
-				
-				// 5. Setup Recovery Timer
-				SetupRecoveryTimer(Controller);
-			}
-			else
-			{
-				AINPC_LOG(Warning, "[%s] Failed to reserve slot on %s (All occupied?)", *ActionName, *TargetSmartObject->GetName());
-				TargetSmartObject = nullptr;
-			}
+			AINPC_LOG(Warning, "[%s] Failed to reserve slot on %s (All occupied?)",
+				*ActionName, *TargetSmartObject->GetName());
+			TargetSmartObject = nullptr;
+			ReservedPawn.Reset();
+			return false;
 		}
-		else
-		{
-			// Fallback: Legacy reservation (no SmartObjectComponent)
-			if (SmartObjectMgr->TryReserveSmartObject(TargetSmartObject, Controller->GetPawn()))
-			{
-				ReservedResource = TargetSmartObject;
-				Controller->MoveToActor(ReservedResource, 150.0f);
-				AINPC_LOG(Log, "[%s] (Legacy) Reserved and moving to: %s", *ActionName, *ReservedResource->GetName());
-				LastMoveRetryTime = Controller->GetWorld()->GetTimeSeconds();
-				SetupRecoveryTimer(Controller);
-			}
-			else
-			{
-				AINPC_LOG(Warning, "[%s] Failed to reserve resource: %s", *ActionName, *TargetSmartObject->GetName());
-				TargetSmartObject = nullptr;
-			}
-		}
+
+
+		const FVector TargetLoc = ProjectToNavMesh(
+			Controller->GetWorld(), SmartComp->GetInteractionLocation(ReservedSlotIndex));
+		Controller->MoveToLocation(TargetLoc, 100.0f, true, true, true);
+		AINPC_LOG(Log, "[%s] Reserved Slot %d on %s, moving to %s",
+			*ActionName, ReservedSlotIndex, *TargetSmartObject->GetName(), *TargetLoc.ToString());
+	}
+	else if (Mgr->TryReserveSmartObject(TargetSmartObject, Controller->GetPawn()))
+	{
+		// Legacy reservation (no SmartObjectComponent)
+
+		Controller->MoveToActor(TargetSmartObject, 150.0f);
+		AINPC_LOG(Log, "[%s] (Legacy) Reserved and moving to %s",
+			*ActionName, *TargetSmartObject->GetName());
 	}
 	else
 	{
-		AINPC_LOG(Warning, "[%s] No valid unreserved Smart Object found for tag: %s within %.0f cm", *ActionName, *SmartObjectTag.ToString(), MaxSmartObjectSearchRadius);
+		AINPC_LOG(Warning, "[%s] Failed to reserve resource: %s",
+			*ActionName, *TargetSmartObject->GetName());
+		TargetSmartObject = nullptr;
+		ReservedPawn.Reset();
+		return false;
 	}
+
+	Phase = ESmartInteractionPhase::Approaching;
+	return true;
+}
+
+void UAction_SmartObject::Enter_Implementation(AAIController* Controller)
+{
+	if (TargetSmartObject || ReservedPawn.IsValid()) ReleaseInteraction(Controller);
+	Super::Enter_Implementation(Controller);
+
+	if (!Controller || !Controller->GetWorld()) return;
+
+	TargetSmartObject = nullptr;
+	ReservedSlotIndex = -1;
+	ReservedPawn.Reset();
+	Phase = ESmartInteractionPhase::Inactive;
+	bReservedResourceUnit = false;
+	bResourceReady = false;
+	LastMoveRetryTime = -100.0f;
+	MoveRetryCount = 0;
+	if ((bRequiresResource && (!CanReserveResource.IsBound() || !CanReserveResource.Execute()))
+		|| !BeginReservation(Controller))
+	{
+		FinishInteraction(Controller, false);
+		return;
+	}
+	bReservedResourceUnit = bRequiresResource;
+}
+
+bool UAction_SmartObject::TryBeginInteraction(AAIController* Controller)
+{
+	if (!Controller || !Controller->GetPawn() || !IsValid(TargetSmartObject)) return false;
+	if (Phase != ESmartInteractionPhase::Approaching) return false;
+	if (!IsAtReservedSlot(Controller)) return false;
+
+	auto* Anim = InteractionAnim(ReservedPawn.Get());
+	if (bRequiresResource && (!InteractionMontage || !Anim)) return false;
+	Phase = ESmartInteractionPhase::Interacting;
+	ActionStartTime = Controller->GetWorld()->GetTimeSeconds();
+	CommitmentStartTime = ActionStartTime;
+	Controller->SetFocalPoint(TargetSmartObject->GetActorLocation());
+	if (Anim && InteractionMontage)
+	{
+		const bool bPlayed = Anim->Montage_Play(InteractionMontage, 1.f) > 0.f;
+		if (!bPlayed && bRequiresResource) return false;
+		if (bPlayed && bLoopAnimation && InteractionMontage->GetNumSections() == 1)
+		{
+			const FName Section = InteractionMontage->GetSectionName(0);
+			Anim->Montage_SetNextSection(Section, Section, InteractionMontage);
+		}
+	}
+	SetupRecoveryTimer(Controller);
+	return true;
 }
 
 void UAction_SmartObject::Execute_Implementation(AAIController* Controller)
 {
-	if (!Controller) return;
-
-	// Determine Target Destination (use slot location if reserved)
-	FVector Destination = FVector::ZeroVector;
-	
-	if (TargetSmartObject)
+	if (IsFinished() || Phase == ESmartInteractionPhase::Interrupted) return;
+	if (!OwnsReservation(Controller)) { FinishInteraction(Controller, false); return; }
+	const float Now = Controller->GetWorld()->GetTimeSeconds();
+	if (IsInteracting())
 	{
-		USmartObjectComponent* SmartComp = TargetSmartObject->FindComponentByClass<USmartObjectComponent>();
-		if (SmartComp && ReservedSlotIndex >= 0)
+		if (!IsAtReservedSlot(Controller)) { FinishInteraction(Controller, false); return; }
+		if (bRequiresResource && !bResourceReady && Now - ActionStartTime > 5.f)
 		{
-			Destination = SmartComp->GetInteractionLocation(ReservedSlotIndex);
+			FinishInteraction(Controller, false);
+			return;
 		}
-		else
+		if (InteractionMontage && bLoopAnimation)
 		{
-			Destination = TargetSmartObject->GetActorLocation();
+			auto* Anim = InteractionAnim(ReservedPawn.Get());
+			if (Anim && !Anim->Montage_IsPlaying(InteractionMontage))
+			{
+				if (bRequiresResource) { FinishInteraction(Controller, false); return; }
+				if (ActionDuration <= 0.f || Now - ActionStartTime < ActionDuration)
+					Anim->Montage_Play(InteractionMontage, 1.f);
+			}
 		}
-		
-		// ✅ Project to NavMesh to avoid underground targets
-		Destination = ProjectToNavMesh(Controller->GetWorld(), Destination);
+		return;
 	}
-	
-	// ✅ 如果没有目标（或Retry），尝试重新查找
-	// If no target, try to find one again
-	if (!TargetSmartObject)
+	if (IsAtReservedSlot(Controller))
 	{
-		USmartObjectManager* SmartObjectMgr = nullptr;
-		if (UWorld* World = Controller->GetWorld())
-		{
-			SmartObjectMgr = World->GetSubsystem<USmartObjectManager>();
-		}
-
-		if (SmartObjectMgr && SmartObjectTag.IsValid())
-		{
-			// ✅ Use same search radius limit
-			const float MaxSmartObjectSearchRadius = 5000.0f;
-			TargetSmartObject = SmartObjectMgr->FindBestSmartObject(Controller->GetPawn(), SmartObjectTag, MaxSmartObjectSearchRadius);
-			
-			if (TargetSmartObject)
-			{
-				USmartObjectComponent* SmartComp = TargetSmartObject->FindComponentByClass<USmartObjectComponent>();
-				if (SmartComp)
-				{
-					ReservedSlotIndex = SmartComp->TryReserveSlot(Controller->GetPawn());
-					if (ReservedSlotIndex >= 0)
-					{
-						ReservedResource = TargetSmartObject;
-						Destination = SmartComp->GetInteractionLocation(ReservedSlotIndex);
-						Controller->MoveToLocation(Destination, 100.0f, true, true, true);
-						UE_LOG(LogTemp, Log, TEXT("[%s] (Retry) Reserved Slot %d, moving to: %s"), *ActionName, ReservedSlotIndex, *Destination.ToString());
-						LastMoveRetryTime = Controller->GetWorld()->GetTimeSeconds();
-						SetupRecoveryTimer(Controller);
-					}
-					else
-					{
-						TargetSmartObject = nullptr;
-					}
-				}
-				else
-				{
-					// Legacy fallback
-					if (SmartObjectMgr->TryReserveSmartObject(TargetSmartObject, Controller->GetPawn()))
-					{
-						ReservedResource = TargetSmartObject;
-						Destination = TargetSmartObject->GetActorLocation();
-						Controller->MoveToActor(TargetSmartObject, 200.0f);
-						UE_LOG(LogTemp, Log, TEXT("[%s] (Retry Legacy) Moving to: %s"), *ActionName, *TargetSmartObject->GetName());
-						LastMoveRetryTime = Controller->GetWorld()->GetTimeSeconds();
-						SetupRecoveryTimer(Controller);
-					}
-					else
-					{
-						TargetSmartObject = nullptr;
-					}
-				}
-			}
-		}
-		
-		// 还是没找到，直接返回
-		if (!TargetSmartObject) return;
+		if (!TryBeginInteraction(Controller)) FinishInteraction(Controller, false);
+		return;
 	}
-
-	// 1. Check if reached
-	EPathFollowingStatus::Type Status = Controller->GetMoveStatus();
-	float CurrentTime = Controller->GetWorld()->GetTimeSeconds();
-	
-	// 🔍 调试：显示移动状态（每 2 秒）
-	if (CurrentTime - LastDebugTime > 2.0f)
+	if (Now - LastMoveRetryTime <= 3.f) return;
+	LastMoveRetryTime = Now;
+	const FVector PawnLoc = ReservedPawn->GetActorLocation();
+	const bool bProgress = Controller->GetMoveStatus() == EPathFollowingStatus::Moving &&
+		FVector::Dist2D(PawnLoc, LastMoveLocation) > 25.f;
+	LastMoveLocation = PawnLoc;
+	if (bProgress)
 	{
-		// ✅ 使用 2D 距离 (忽略高度 Z 轴差异)
-		float DistSq2D = FVector::DistSquaredXY(Controller->GetPawn()->GetActorLocation(), Destination);
-		float Dist2D = FMath::Sqrt(DistSq2D);
-		UE_LOG(LogTemp, Log, TEXT("[%s] MoveStatus: %d, Dist2D: %.0f cm (Ignored Z), bIsInteracting: %s"), 
-			   *ActionName, (int)Status, Dist2D, bIsInteracting ? TEXT("Yes") : TEXT("No"));
-		LastDebugTime = CurrentTime;
+		MoveRetryCount = 0;
+		return;
 	}
-	
-	// If Idle or Waiting, we might be there
-	if (Status == EPathFollowingStatus::Idle)
+	if (++MoveRetryCount >= 5)
 	{
-		// Double check distance to be sure (使用 200cm = 2m)
-		// Use Destination which accounts for Offset
-		// ✅ CHANGE: Use DistSquaredXY to ignore height differences (e.g. object underground)
-		float DistSq2D = FVector::DistSquaredXY(Controller->GetPawn()->GetActorLocation(), Destination);
-		if (DistSq2D < 200.0f * 200.0f) // Within 2m horizontally
-			{
-			if (!bIsInteracting)
-			{
-				// ✅ 刚到达，开始交互 / Just arrived, start interaction
-				bIsInteracting = true;
-				ActionStartTime = Controller->GetWorld()->GetTimeSeconds();
-				CommitmentStartTime = ActionStartTime;  // Restart commitment from interaction, not walk
-
-				// ✅ 设定朝向：交互时必须朝向 Smart Object (例如挖矿时面朝矿石)
-				// Set facing: Must face the Smart Object during interaction
-				if (TargetSmartObject)
-				{
-					Controller->SetFocalPoint(TargetSmartObject->GetActorLocation());
-				}
-
-				// ✅ 确保 Timer 已设置（可能 Enter 失败了）
-				// Ensure timer is set up (Enter might have failed)
-				if (!RecoveryTimerHandle.IsValid())
-				{
-					SetupRecoveryTimer(Controller);
-				}
-
-				// ✅ 播放动画 / Play animation
-				if (InteractionMontage && Controller->GetPawn())
-				{
-					if (ACharacter* Character = Cast<ACharacter>(Controller->GetPawn()))
-					{
-						if (UAnimInstance* AnimInstance = Character->GetMesh()->GetAnimInstance())
-						{
-							// 播放 Montage
-							AnimInstance->Montage_Play(InteractionMontage, 1.0f);
-							
-							// 如果需要循环
-							if (bLoopAnimation)
-							{
-								AnimInstance->Montage_SetNextSection(FName("Default"), FName("Default"), InteractionMontage);
-							}
-
-							UE_LOG(LogTemp, Log, TEXT("[%s] Playing animation: %s (Loop: %s)"), 
-								   *ActionName, *InteractionMontage->GetName(), bLoopAnimation ? TEXT("Yes") : TEXT("No"));
-						}
-					}
-				}
-			}
-			
-			// 2. Timer handles recovery now (no need for per-frame calls)
-			
-			// ✅ Manual Loop Fallback: If animation finished but action continues, replay it
-			if (bIsInteracting && bLoopAnimation && InteractionMontage)
-			{
-				if (ACharacter* Character = Cast<ACharacter>(Controller->GetPawn()))
-				{
-					if (UAnimInstance* AnimInstance = Character->GetMesh()->GetAnimInstance())
-					{
-						if (!AnimInstance->Montage_IsPlaying(InteractionMontage))
-						{
-							// Only replay if duration permit (or infinite)
-							float ElapsedTime = Controller->GetWorld()->GetTimeSeconds() - ActionStartTime;
-							if (ActionDuration <= 0.0f || ElapsedTime < ActionDuration)
-							{
-								AnimInstance->Montage_Play(InteractionMontage, 1.0f);
-							}
-						}
-					}
-				}
-			}
-
-			// 3. 检查是否超过持续时长 / Check if duration expired
-			if (ActionDuration > 0.0f)
-			{
-				float ElapsedTime = Controller->GetWorld()->GetTimeSeconds() - ActionStartTime;
-				if (ElapsedTime >= ActionDuration)
-				{
-					UE_LOG(LogTemp, Log, TEXT("[%s] Duration expired (%.1fs), action should end soon"), 
-						   *ActionName, ElapsedTime);
-					// Note: Utility AI 会在下一帧重新评估并可能切换动作
-					// The Utility AI will re-evaluate next frame and may switch actions
-				}
-			}
-			}
-		else
-		{
-			// Maybe got stuck? Retry move?
-			// ✅ Throttle Retries: Only retry every 3.0 seconds
-			if (CurrentTime - LastMoveRetryTime > 3.0f)
-			{
-				MoveRetryCount++;
-				
-				if (MoveRetryCount <= 3)
-				{
-					// Try with progressively larger acceptance radius
-					float AcceptRadius = 100.0f + (MoveRetryCount * 50.0f);
-					EPathFollowingRequestResult::Type MoveResult = Controller->MoveToLocation(
-						Destination, AcceptRadius, true, true, true);
-					
-					if (MoveResult == EPathFollowingRequestResult::Failed)
-					{
-						AINPC_LOG(Warning, "[%s] (Retry #%d) Path to %s is UNREACHABLE! Will try MoveToActor.", 
-							*ActionName, MoveRetryCount, *Destination.ToString());
-						
-						// Fallback: Try MoveToActor instead (uses pathfinding to actor's navmesh position)
-						if (TargetSmartObject)
-						{
-							Controller->MoveToActor(TargetSmartObject, AcceptRadius);
-						}
-					}
-					else
-					{
-						AINPC_LOG(Warning, "[%s] (Retry #%d) Moving to: %s (Radius: %.0f)", 
-							*ActionName, MoveRetryCount, *Destination.ToString(), AcceptRadius);
-					}
-				}
-				else if (MoveRetryCount == 4)
-				{
-					// Last resort: Just move NEAR the target actor with very large radius
-					if (TargetSmartObject)
-					{
-						Controller->MoveToActor(TargetSmartObject, 300.0f);
-						AINPC_LOG(Warning, "[%s] (Retry #%d) Final attempt - moving NEAR actor with 300cm radius", 
-							*ActionName, MoveRetryCount);
-					}
-				}
-				else if (MoveRetryCount == 5)
-				{
-					// Give up on movement but start interaction anyway if close enough
-					float Dist2D = FVector::DistXY(Controller->GetPawn()->GetActorLocation(), Destination);
-					if (Dist2D < 500.0f) // Within 5 meters
-						{
-						AINPC_LOG(Warning, "[%s] Close enough (%.0f cm), starting interaction despite path issues", 
-							*ActionName, Dist2D);
-						bIsInteracting = true;
-						ActionStartTime = Controller->GetWorld()->GetTimeSeconds();
-						CommitmentStartTime = ActionStartTime;  // Restart commitment from interaction, not walk
-						if (TargetSmartObject)
-						{
-							Controller->SetFocalPoint(TargetSmartObject->GetActorLocation());
-						}
-						SetupRecoveryTimer(Controller);
-						}
-					else
-					{
-						AINPC_LOG_ERROR("[%s] ❌ Failed to reach target after 5 retries. Too far (%.0f cm).", 
-							*ActionName, Dist2D);
-					}
-				
-					LastMoveRetryTime = CurrentTime;
-				}
-			}
-		}
+		PathRetryAfter = Now + 5.f;
+		FinishInteraction(Controller, false);
+		return;
 	}
+	auto* Pawn = ReservedPawn.Get();
+	if (MoveRetryCount == 2)
+	{
+		auto* Nav = FNavigationSystem::GetCurrent<UNavigationSystemV1>(Controller->GetWorld());
+		FNavLocation Side;
+		const FVector Here = Pawn->GetActorLocation();
+		if (Nav && Nav->GetRandomReachablePointInRadius(Here, 375.f, Side) &&
+			FVector::Dist2D(Here, Side.Location) > 120.f &&
+			Controller->MoveToLocation(Side.Location, 45.f, true, true, true, false, nullptr, false)
+				== EPathFollowingRequestResult::RequestSuccessful) return;
+	}
+	auto* Smart = TargetSmartObject->FindComponentByClass<USmartObjectComponent>();
+	if (Smart)
+	{
+		const FVector Slot = Smart->GetInteractionLocation(ReservedSlotIndex);
+		Controller->MoveToLocation(ProjectToNavMesh(Controller->GetWorld(), Slot), 100.f, true, true, true, false, nullptr, false);
+	}
+	else Controller->MoveToActor(TargetSmartObject, 150.f);
+}
+
+void UAction_SmartObject::FinishInteraction(AAIController* Controller, bool bSuccess)
+{
+	if (IsFinished()) return;
+	Phase = bSuccess ? ESmartInteractionPhase::Completed : ESmartInteractionPhase::Failed;
+	if (!bSuccess && Controller && Controller->GetWorld())
+		PathRetryAfter = FMath::Max(PathRetryAfter, Controller->GetWorld()->GetTimeSeconds() + 1.f);
+	ReleaseInteraction(Controller);
 }
 
 void UAction_SmartObject::Exit_Implementation(AAIController* Controller)
 {
-	bIsInteracting = false;
-	
-	// ✅ Clear Recovery Timer
-	if (Controller && Controller->GetWorld())
-	{
-		Controller->GetWorld()->GetTimerManager().ClearTimer(RecoveryTimerHandle);
-	}
-	
-	// ✅ 停止动画 / Stop animation
-	if (InteractionMontage && Controller && Controller->GetPawn())
-	{
-		if (ACharacter* Character = Cast<ACharacter>(Controller->GetPawn()))
-		{
-			if (UAnimInstance* AnimInstance = Character->GetMesh()->GetAnimInstance())
-			{
-				if (AnimInstance->Montage_IsPlaying(InteractionMontage))
-				{
-					AnimInstance->Montage_Stop(0.2f, InteractionMontage);
-					UE_LOG(LogTemp, Log, TEXT("[%s] Stopped animation: %s"), 
-						   *ActionName, *InteractionMontage->GetName());
-				}
-			}
-		}
-	}
+	if (!IsFinished()) Phase = ESmartInteractionPhase::Interrupted;
+	ReleaseInteraction(Controller);
+	Super::Exit_Implementation(Controller);
+}
 
-	// ✅ 重置状态 / Reset state
-	bIsInteracting = false;
-	
-	// ✅ Release Slot Reservation (NEW)
-	if (ReservedResource && Controller)
+void UAction_SmartObject::ReleaseInteraction(AAIController* Controller)
+{
+	++TimerEpoch;
+	bReservedResourceUnit = false;
+	bResourceReady = false;
+	UWorld* World = Controller ? Controller->GetWorld() : nullptr;
+	if (World) World->GetTimerManager().ClearTimer(RecoveryTimerHandle);
+	APawn* Pawn = ReservedPawn.Get();
+	if (Pawn && IsValid(TargetSmartObject))
 	{
-		if (USmartObjectComponent* SmartComp = ReservedResource->FindComponentByClass<USmartObjectComponent>())
+		if (auto* Smart = TargetSmartObject->FindComponentByClass<USmartObjectComponent>())
 		{
-			if (ReservedSlotIndex >= 0)
-			{
-				SmartComp->ReleaseSlot(ReservedSlotIndex, Controller->GetPawn());
-				UE_LOG(LogTemp, Log, TEXT("[%s] Released Slot %d on %s"), *ActionName, ReservedSlotIndex, *ReservedResource->GetName());
-			}
+			if (ReservedSlotIndex != INDEX_NONE) Smart->ReleaseSlot(ReservedSlotIndex, Pawn);
 		}
-		else
-		{
-			// Legacy: Release via Manager
-			if (UWorld* World = Controller->GetWorld())
-			{
-				if (USmartObjectManager* SmartObjectMgr = World->GetSubsystem<USmartObjectManager>())
-				{
-					SmartObjectMgr->ReleaseReservation(ReservedResource, Controller->GetPawn());
-					UE_LOG(LogTemp, Log, TEXT("[%s] (Legacy) Released Reservation on %s"), *ActionName, *ReservedResource->GetName());
-				}
-			}
-		}
+		else if (auto* Manager = World ? World->GetSubsystem<USmartObjectManager>() : nullptr)
+			Manager->ReleaseReservation(TargetSmartObject, Pawn);
 	}
-
-	TargetSmartObject = nullptr;
-	ReservedResource = nullptr;
-	ReservedSlotIndex = -1;
-	
-	if (Controller)
+	if (Pawn && Controller && Pawn == Controller->GetPawn())
 	{
 		Controller->StopMovement();
 		Controller->ClearFocus(EAIFocusPriority::Gameplay);
 	}
-	
-	UE_LOG(LogTemp, Log, TEXT("[%s] Exit - Reset state"), *ActionName);
+	ReservedPawn.Reset();
+	TargetSmartObject = nullptr;
+	ReservedSlotIndex = INDEX_NONE;
+	if (auto* Anim = InteractionAnim(Pawn); Anim && InteractionMontage && Anim->Montage_IsPlaying(InteractionMontage))
+		Anim->Montage_Stop(.2f, InteractionMontage);
 }
-
-// =========================================================
-// ✅ ShouldExit REMOVED - Now handled by Transition System
-// Previous hardcoded logic (Emergency checks, Duration, Need satisfaction)
-// is now data-driven via:
-// - Priority (EActionPriority::Needs)
-// - CommitmentTime (replaces ActionDuration lock)
-// - ExitConditions (replaces Hunger < 0.2, Fatigue < 0.2 checks)
-// =========================================================
 
 void UAction_SmartObject::SetupRecoveryTimer(AAIController* Controller)
 {
-	if (!Controller || !Controller->GetWorld()) return;
-
-	// ✅ Read RestoreValue from SmartObject
-	float RestoreRate = 0.2f; // Default fallback
-	if (TargetSmartObject)
-	{
-		if (USmartObjectComponent* SmartComp = TargetSmartObject->FindComponentByClass<USmartObjectComponent>())
-		{
-			RestoreRate = SmartComp->RestoreValue;
-			UE_LOG(LogTemp, Warning, TEXT("[%s] ✅ Read RestoreValue from SmartObject '%s': %.2f/s"), 
-			       *ActionName, *TargetSmartObject->GetName(), RestoreRate);
-		}
-		else
-		{
-			UE_LOG(LogTemp, Error, TEXT("[%s] ❌ SmartObject '%s' has NO SmartObjectComponent! Using default %.2f/s"), 
-			       *ActionName, *TargetSmartObject->GetName(), RestoreRate);
-		}
-	}
-
-	// ✅ Capture WeakPtr to prevent crash if Controller or Action is destroyed
-	TWeakObjectPtr<AAIController> WeakController(Controller);
+	auto* World = Controller->GetWorld();
+	World->GetTimerManager().ClearTimer(RecoveryTimerHandle);
 	TWeakObjectPtr<UAction_SmartObject> WeakSelf(this);
-
-	// ✅ Clear any existing timer before setting a new one (prevents orphaned timers)
-	Controller->GetWorld()->GetTimerManager().ClearTimer(RecoveryTimerHandle);
-
-	// ✅ Setup Timer (1 second interval, repeat)
-	Controller->GetWorld()->GetTimerManager().SetTimer(
-		RecoveryTimerHandle,
-		[WeakSelf, WeakController]()
+	TWeakObjectPtr<AAIController> WeakController(Controller);
+	const uint32 Epoch = ++TimerEpoch;
+	World->GetTimerManager().SetTimer(RecoveryTimerHandle,
+		[WeakSelf, WeakController, Epoch]()
 		{
 			UAction_SmartObject* Self = WeakSelf.Get();
-			AAIController* StrongController = WeakController.Get();
-			if (Self && StrongController)
-			{
-				Self->RestoreStats(StrongController);
-			}
-		},
-		1.0f,  // 每1秒执行一次
-		true   // 重复执行
-	);
-
-	UE_LOG(LogTemp, Log, TEXT("[%s] ✅ Recovery Timer Started (Rate: %.2f/s)"), *ActionName, RestoreRate);
+			AAIController* Ctl = WeakController.Get();
+			if (!Self || !Ctl || Self->TimerEpoch != Epoch) return;
+			if (Self->Phase != ESmartInteractionPhase::Interacting && Self->Phase != ESmartInteractionPhase::Committed) return;
+			if (!Self->IsAtReservedSlot(Ctl)) { Self->FinishInteraction(Ctl, false); return; }
+			Self->RestoreStats(Ctl);
+		}, 1.0f, true);
 }
 
 void UAction_SmartObject::RestoreStats(AAIController* Controller)
@@ -521,14 +351,7 @@ void UAction_SmartObject::RestoreStats(AAIController* Controller)
 	UNPCMentalState* State = UtilController->MentalState;
 	if (!State) return;
 
-	// ✅ FIX: Only restore stats when NPC has actually reached the SmartObject and is interacting.
-	// Previously, stats were restored while still walking, causing the action's score to drop
-	// and get interrupted by other actions before the NPC could actually eat/sleep/work.
-	if (!bIsInteracting)
-	{
-		return;
-	}
-
+	if (!IsInteracting() || !IsAtReservedSlot(Controller)) return;
 	// ✅ Read RestoreValue from SmartObject
 	float RestoreRate = 0.2f; // Default fallback
 	if (TargetSmartObject)
@@ -540,20 +363,42 @@ void UAction_SmartObject::RestoreStats(AAIController* Controller)
 	}
 
 	// ✅ Directly apply RestoreRate (no DeltaTime multiplication needed - timer runs every 1 second)
-	if (SmartObjectTag == AINPCTags::Interaction_Eat)
+	if (SmartObjectTag.MatchesTag(AINPCTags::Interaction_Eat))
 	{
+		if (bRequiresResource)
+		{
+			auto* Anim = InteractionAnim(ReservedPawn.Get());
+			if (!Anim || !InteractionMontage || !Anim->Montage_IsPlaying(InteractionMontage) ||
+				!FMath::IsFinite(RestoreRate) || RestoreRate <= 0.f)
+			{
+				FinishInteraction(Controller, false);
+				return;
+			}
+			if (State->Hunger <= .1f) { FinishInteraction(Controller, true); return; }
+			if (Phase != ESmartInteractionPhase::Committed)
+			{
+				if (!bResourceReady) return;
+				// Spend the reserved serving before applying the first recovery tick.
+				if (!HasResourceClaim() || !CommitResource.IsBound() || !CommitResource.Execute(ReservedPawn.Get(), this))
+				{
+					FinishInteraction(Controller, false);
+					return;
+				}
+			}
+		}
 		float OldHunger = State->Hunger;
 		State->Hunger = FMath::Clamp(State->Hunger - RestoreRate, 0.0f, 1.0f);
 		float Delta = OldHunger - State->Hunger;
-		UTILITY_LOG(Warning, "[%s] Eating... Hunger: %.2f (-%.2f this tick, Rate: %.2f/s)", 
+		if (bRequiresResource && State->Hunger <= .1f) FinishInteraction(Controller, true);
+		UTILITY_LOG(Warning, "[%s] Eating... Hunger: %.2f (-%.2f this tick, Rate: %.2f/s)",
 		       *ActionName, State->Hunger, Delta, RestoreRate);
 	}
-	else if (SmartObjectTag == AINPCTags::Interaction_Rest)
+	else if (SmartObjectTag.MatchesTag(AINPCTags::Interaction_Rest))
 	{
 		float OldFatigue = State->Fatigue;
 		State->Fatigue = FMath::Clamp(State->Fatigue - RestoreRate, 0.0f, 1.0f);
 		float Delta = OldFatigue - State->Fatigue;
-		UTILITY_LOG(Warning, "[%s] Sleeping... Fatigue: %.2f (-%.2f this tick, Rate: %.2f/s)", 
+		UTILITY_LOG(Warning, "[%s] Sleeping... Fatigue: %.2f (-%.2f this tick, Rate: %.2f/s)",
 		       *ActionName, State->Fatigue, Delta, RestoreRate);
 	}
 	// ✅ Work actions reduce Boredom (work provides purpose and fulfillment)
@@ -562,13 +407,13 @@ void UAction_SmartObject::RestoreStats(AAIController* Controller)
 		float OldBoredom = State->Boredom;
 		State->Boredom = FMath::Clamp(State->Boredom - RestoreRate, 0.0f, 1.0f);
 		float Delta = OldBoredom - State->Boredom;
-		UTILITY_LOG(Warning, "[%s] Working... Boredom: %.2f -> %.2f (Δ=%.2f, Rate: %.2f/s)", 
+		UTILITY_LOG(Warning, "[%s] Working... Boredom: %.2f -> %.2f (Δ=%.2f, Rate: %.2f/s)",
 		       *ActionName, OldBoredom, State->Boredom, Delta, RestoreRate);
 	}
 	else
 	{
 		// ⚠️ DEBUG: Log when tag doesn't match any known category
-		UTILITY_LOG(Warning, "[%s] ⚠️ RestoreStats called but tag '%s' didn't match Eat/Rest/Work!", 
+		UTILITY_LOG(Warning, "[%s] ⚠️ RestoreStats called but tag '%s' didn't match Eat/Rest/Work!",
 		       *ActionName, *SmartObjectTag.ToString());
 	}
     // Add more cases here as needed (e.g. Socializing -> Reduce Loneliness)

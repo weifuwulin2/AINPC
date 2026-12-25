@@ -44,58 +44,7 @@ AActor* UTargetSelectionSubsystem::SelectTarget(
 	AActor* CachedTarget = GetCachedTarget(Controller, Context, Config, MyPawn, FactionComp);
 	if (CachedTarget)
 	{
-		// Verify cached target is still valid (not dead/ragdoll, still in range, Combat Policy)
-		bool bIsDead = CachedTarget->ActorHasTag(FName("Dead")) || CachedTarget->ActorHasTag(FName("Status.Dead"));
-		if (!bIsDead)
-		{
-			if (ACharacter* CharTarget = Cast<ACharacter>(CachedTarget))
-			{
-				if (CharTarget->GetMesh() && CharTarget->GetMesh()->IsSimulatingPhysics())
-				{
-					bIsDead = true;
-				}
-			}
-		}
-
-		if (!bIsDead)
-		{
-			// Squad members bypass distance check for cache validation
-			bool bCachedIsSquadMember = false;
-			if (UNarrativeSquadSubsystem* NarrativeSys = Controller->GetWorld()->GetSubsystem<UNarrativeSquadSubsystem>())
-			{
-				TArray<AActor*> SquadMembers;
-				if (NarrativeSys->GetSquadMembers(MyPawn, SquadMembers))
-				{
-					bCachedIsSquadMember = SquadMembers.Contains(CachedTarget);
-				}
-			}
-
-			float Distance = FVector::Dist(MyPawn->GetActorLocation(), CachedTarget->GetActorLocation());
-			if (bCachedIsSquadMember || Distance <= Config.MaxDistance)
-			{
-				// ✅ FIX: Validate Combat Policy for cached targets
-				// 修复：为缓存目标验证战斗策略
-				if (Context == ETargetSelectionContext::Combat)
-				{
-					if (FactionComp && !FactionComp->EvaluateCombatPolicy(MyPawn, CachedTarget))
-					{
-						// InScene started, cached combat target invalid
-						TARGET_LOG(Log, "   ⚠️ Cached target invalid: Combat Policy changed (InScene?)");
-						InvalidateCache(Controller);
-						CachedTarget = nullptr; // Force re-selection
-					}
-				}
-				
-				if (CachedTarget) // Still valid after all checks
-				{
-					TARGET_LOG(Verbose, "Using cached target: %s for context: %d", 
-						*CachedTarget->GetName(), (int32)Context);
-					return CachedTarget;
-				}
-			}
-		}
-		
-		// Cache invalid, clear it
+		if (IsValidTarget(CachedTarget, MyPawn, Context, Config, FactionComp)) return CachedTarget;
 		InvalidateCache(Controller);
 	}
 
@@ -104,7 +53,7 @@ AActor* UTargetSelectionSubsystem::SelectTarget(
 	
 	if (Candidates.Num() == 0)
 	{
-		TARGET_LOG(Warning, "No valid target candidates found for context: %d", (int32)Context);
+		TARGET_LOG(Verbose, "No valid target candidates found for context: %d", (int32)Context);
 		return nullptr;
 	}
 
@@ -219,7 +168,6 @@ TArray<AActor*> UTargetSelectionSubsystem::GetTargetCandidates(
 	for (AActor* Actor : PerceivedActors)
 	{
 		bool bIsValid = IsValidTarget(Actor, MyPawn, Context, Config, FactionComp);
-		TARGET_LOG(Verbose, "   - %s: %s", *Actor->GetName(), bIsValid ? TEXT("✅ VALID") : TEXT("❌ FILTERED"));
 		
 		if (bIsValid)
 		{
@@ -476,6 +424,7 @@ AActor* UTargetSelectionSubsystem::SelectTargetByLLM(
 	for (AActor* Actor : Candidates)
 	{
 		FString SmartName = AINPCHelpers::GetSmartActorName(Actor);
+		if (NameToActorMap.Contains(SmartName)) return nullptr; // Ambiguous name: use local scoring.
 		CandidateNames.Add(SmartName);
 		NameToActorMap.Add(SmartName, Actor);
 	}
@@ -521,48 +470,6 @@ AActor* UTargetSelectionSubsystem::SelectTargetByLLM(
 		return *FoundActor;
 	}
 
-	// ✅ Fuzzy Match Fallback
-	// LLM might reply "Grim Redbeard" instead of "Grim Redbeard (Guard, Stoic)"
-	AActor* BestMatchActor = nullptr;
-	int32 BestMatchLength = 0;
-
-	for (const auto& Pair : NameToActorMap)
-	{
-		FString CandidateName = Pair.Key;
-		
-		// 1. Check if Candidate contains Selection (e.g. Candidate="Grim (Guard)", Selection="Grim")
-		if (CandidateName.Contains(SelectedName))
-		{
-			// Prefer the shortest match that contains selection (most precise?) or longest?
-			// Actually, just taking the first strong match is usually fine for names.
-			BestMatchActor = Pair.Value;
-			break;
-		}
-		
-		// 2. Check if Selection contains Candidate (e.g. Selection="I choose Grim (Guard)", Candidate="Grim (Guard)")
-		if (SelectedName.Contains(CandidateName))
-		{
-			BestMatchActor = Pair.Value;
-			break;
-		}
-
-		// 3. Check partial name match (First name basis)
-		// Split strings by space and check first token? 
-		// Simpler: Check if Candidate starts with Selection
-		if (CandidateName.StartsWith(SelectedName))
-		{
-			BestMatchActor = Pair.Value;
-			break;
-		}
-	}
-
-	if (BestMatchActor)
-	{
-		TARGET_LOG(Warning, "  ~ LLM Result (Fuzzy Match): LLM said '%s' → matched candidate '%s'",
-			*SelectedName, *AINPCHelpers::GetSmartActorName(BestMatchActor));
-		return BestMatchActor;
-	}
-
 	TARGET_LOG(Warning, "  ✗ LLM Result (NO MATCH): LLM returned '%s' but no candidate matched", *SelectedName);
 	return nullptr;
 }
@@ -579,7 +486,8 @@ bool UTargetSelectionSubsystem::IsValidTarget(
 	UFactionReputationComponent* FactionComp
 )
 {
-	if (!Target || Target == MyPawn) return false;
+	if (!IsValid(MyPawn) || !IsValid(Target) || Target == MyPawn ||
+		MyPawn->ActorHasTag("Dead") || MyPawn->ActorHasTag("Status.Dead")) return false;
 
 	// ✅ FIX: Reduced log verbosity to prevent flooding
 	TARGET_LOG(Verbose, "🔍 [IsValidTarget] Checking %s for %s (Context: %d)", 
@@ -645,36 +553,11 @@ bool UTargetSelectionSubsystem::IsValidTarget(
 	// Context-specific validation
 	if (Context == ETargetSelectionContext::Combat)
 	{
-		// ✅ CRITICAL FIX: Check Combat Policy BEFORE selecting combat targets
-		// This prevents NPCs from entering Attack Action during InScene
-		// 关键修复：在选择战斗目标前检查战斗策略
-		// 这防止 NPC 在 InScene 时进入攻击动作
-		if (FactionComp)
-		{
-			if (!FactionComp->EvaluateCombatPolicy(MyPawn, Target))
-			{
-				TARGET_LOG(Warning, "   ❌ REJECTED: Combat Policy DENIED (InScene protection)");
-				return false; // InScene protection - no combat targets allowed
-			}
-		}
-		
-		// For combat, avoid friendly targets
-		if (FactionComp)
-		{
-			float Attitude = FactionComp->GetAttitudeTowards(Target);
-			TARGET_LOG(Verbose, "   → Attitude check: %.1f (Threshold: %.1f)", Attitude, Config.FriendlyReputationThreshold);
-
-			if (Attitude > Config.FriendlyReputationThreshold)
-			{
-				TARGET_LOG(Verbose, "   ❌ REJECTED: Too friendly (Attitude %.1f > %.1f)",
-					Attitude, Config.FriendlyReputationThreshold);
-				return false;  // Too friendly to attack
-			}
-		}
-		else
-		{
-			TARGET_LOG(Verbose, "   ⚠️ No FactionComp - skipping attitude check");
-		}
+		if (!Target->IsA<APawn>() || !FactionHelpers::AreActorsHostile(MyPawn, Target)) return false;
+		if (FactionComp && !FactionComp->EvaluateCombatPolicy(MyPawn, Target)) return false;
+		// Respect a stricter designer threshold without classifying neutrals as enemies.
+		if (FactionComp && Config.FriendlyReputationThreshold < 25.f &&
+			FactionComp->GetAttitudeTowards(Target) > Config.FriendlyReputationThreshold) return false;
 	}
 
 	TARGET_LOG(Verbose, "   ✅ ACCEPTED as valid target");
@@ -717,7 +600,7 @@ AActor* UTargetSelectionSubsystem::GetCachedTarget(
 	Key.Context = Context;
 
 	FTargetCacheEntry* CachedEntry = TargetCache.Find(Key);
-	if (CachedEntry && IsCacheValid(*CachedEntry) && CachedEntry->Target.IsValid())
+	if (CachedEntry && CachedEntry->Pawn.Get() == MyPawn && IsCacheValid(*CachedEntry) && CachedEntry->Target.IsValid())
 	{
 		return CachedEntry->Target.Get();
 	}
@@ -735,6 +618,7 @@ void UTargetSelectionSubsystem::CacheTarget(AAIController* Controller, ETargetSe
 
 	FTargetCacheEntry Entry;
 	Entry.Target = Target;
+	Entry.Pawn = Controller->GetPawn();
 
 	if (UWorld* World = GetWorld())
 	{
@@ -803,38 +687,20 @@ void UTargetSelectionSubsystem::NotifyTargetDied(AActor* DeadTarget)
 	}
 
 	// Find all cache entries using this target
-	TArray<FTargetCacheKey> InvalidKeys;
-
+	TSet<TWeakObjectPtr<AAIController>> Affected;
 	for (auto It = TargetCache.CreateIterator(); It; ++It)
 	{
-		const FTargetCacheKey& Key = It.Key();
-		const FTargetCacheEntry& Entry = It.Value();
-
-		if (Entry.Target.Get() == DeadTarget)
+		if (It.Value().Target.Get() == DeadTarget)
 		{
-			// Broadcast invalidation BEFORE removing
-			// This alerts listeners (Action_Attack) to stop immediately
-			OnTargetInvalidated.Broadcast(Key.Controller, DeadTarget);
-
-			InvalidKeys.Add(Key);
-
-			TARGET_LOG(Verbose, "NotifyTargetDied: Target %s invalidated for controller %s",
-				*DeadTarget->GetName(),
-				Key.Controller ? *Key.Controller->GetName() : TEXT("Unknown"));
+			Affected.Add(It.Key().Controller);
+			It.RemoveCurrent();
 		}
+		else if (!It.Key().Controller.IsValid() || !It.Value().Target.IsValid())
+			It.RemoveCurrent();
 	}
-
-	// Remove invalid entries
-	for (const FTargetCacheKey& Key : InvalidKeys)
-	{
-		TargetCache.Remove(Key);
-	}
-
-	if (InvalidKeys.Num() > 0)
-	{
-		TARGET_LOG(Log, "NotifyTargetDied: Invalidated %d cache entries for dead target: %s",
-			InvalidKeys.Num(), *DeadTarget->GetName());
-	}
+	// A callback can re-enter target selection and mutate the cache.
+	for (const auto& Controller : Affected)
+		if (Controller.IsValid()) OnTargetInvalidated.Broadcast(Controller.Get(), DeadTarget);
 }
 
 // ⚠️ DEPRECATED: Tick-based polling replaced with event-driven NotifyTargetDied()

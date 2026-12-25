@@ -1,4 +1,5 @@
 #include "Components/UtilityAIComponent.h"
+#include "Components/GoalComponent.h"
 #include "Controller/UtilityAIController.h"
 #include "UtilityAI/UNPCMentalState.h"
 #include "Components/PersonalityComponent.h"
@@ -6,6 +7,7 @@
 #include "LLM/LLMCommunicator.h"
 #include "Actions/Action_SmartObject.h"
 #include "Actions/Action_Attack.h"
+#include "Social/SocialGameplayTags.h"
 #include "AINPC.h"
 
 UUtilityAIComponent::UUtilityAIComponent()
@@ -72,6 +74,7 @@ void UUtilityAIComponent::LoadActionsFromTable()
     if (!ActionDataTable) return;
 
     // Clear existing actions (important for re-initialization)
+    StopCurrentAction();
     AvailableActions.Empty();
 
     static const FString ContextString(TEXT("UtilityAI Actions Load"));
@@ -107,7 +110,7 @@ void UUtilityAIComponent::LoadActionsFromTable()
                         AllowedList += ProfID.ToString();
                     }
                     
-                    UTILITY_LOG(Warning, "🚫 Skipped Action %s (Requires: [%s], Current: %s)", 
+                    UTILITY_LOG(Verbose, "🚫 Skipped Action %s (Requires: [%s], Current: %s)",
                            *Row->ActionName, *AllowedList, *CurrentProfessionID.ToString());
                     continue;
                 }
@@ -127,9 +130,47 @@ void UUtilityAIComponent::LoadActionsFromTable()
             }
 
             AvailableActions.Add(NewAction);
-            UTILITY_LOG(Warning, "+ Loaded Action: %s", *Row->ActionName);
+            UTILITY_LOG(Verbose, "+ Loaded Action: %s", *Row->ActionName);
         }
     }
+}
+
+bool UUtilityAIComponent::IsDecisionDue(double DistanceSq, double Now)
+{
+    constexpr double NearDistance = 2000.0;
+    constexpr double MidDistance = 5000.0;
+    constexpr double NearSq = NearDistance * NearDistance;
+    constexpr double MidSq = MidDistance * MidDistance;
+    constexpr double MidDelay = 0.4;
+    constexpr double Tolerance = 0.001;
+
+    if (DistanceSq <= NearSq)
+    {
+        NextDecisionTime = 0.0;
+        return true;
+    }
+
+    // Residents can wander beyond 50 m over a full day. Keep their usual
+    // mid-distance decision interval so needs and daily routines still run.
+    if (DistanceSq <= MidSq || (OwnerController && OwnerController->bEvaluateResidentNeeds))
+    {
+        if (NextDecisionTime == 0.0)
+        {
+            NextDecisionTime = Now + MidDelay;
+            return true;
+        }
+
+        if (Now + Tolerance >= NextDecisionTime)
+        {
+            NextDecisionTime = Now + MidDelay;
+            return true;
+        }
+
+        return false;
+    }
+
+    NextDecisionTime = 0.0;
+    return false;
 }
 
 void UUtilityAIComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
@@ -137,41 +178,24 @@ void UUtilityAIComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
     Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
     if (!OwnerController || !OwnerController->MentalState) return;
-
-    // ✅ DISTANCE LOD SYSTEM - Dynamic Performance Optimization
-    // 根据到玩家距离动态调整更新频率
-    AAIController* AIController = Cast<AAIController>(GetOwner());
-    if (AIController && AIController->GetPawn())
+    APawn* Pawn = OwnerController->GetPawn();
+    if (!IsValid(Pawn) || Pawn->ActorHasTag("Dead") || Pawn->ActorHasTag("Status.Dead"))
     {
-        if (UWorld* World = GetWorld())
-        {
-            if (APlayerController* PC = World->GetFirstPlayerController())
-            {
-                if (PC && PC->GetPawn())
-                {
-                    float Distance = FVector::Dist(AIController->GetPawn()->GetActorLocation(),
-                                                  PC->GetPawn()->GetActorLocation());
-
-                    // 距离分级：
-                    // > 5000单位：休眠（完全跳过更新）
-                    if (Distance > 5000.0f)
-                    {
-                        return; // Save ~0.09ms per NPC
-                    }
-
-                    // 2000-5000单位：降级（每2帧更新一次）
-                    if (Distance > 2000.0f)
-                    {
-                        if (GFrameCounter % 2 != 0) return; // 50% update rate
-                    }
-
-                    // < 2000单位：全速更新（正常逻辑）
-                }
-            }
-        }
+        StopCurrentAction();
+        return;
     }
 
-    // 1. 执行决策逻辑 (Evaluate)
+    const double Now = GetWorld()->GetTimeSeconds();
+    APlayerController* Player = GetWorld()->GetFirstPlayerController();
+    if (Player && Player->GetPawn())
+    {
+        const double DistanceSq = FVector::DistSquared(Pawn->GetActorLocation(), Player->GetPawn()->GetActorLocation());
+        // Never leave an active swing and its damage window frozen by distance LOD.
+        if (!IsDecisionDue(DistanceSq, Now) && !Cast<UAction_Attack>(CurrentAction)) return;
+    }
+
+    // An entire short shift can fit between two staggered schedule timer callbacks.
+    if (OwnerController->GoalComp) OwnerController->GoalComp->CheckSchedule();
     EvaluateAndDecide();
 
     // 2. 驱动当前动作 (Execute)
@@ -187,30 +211,42 @@ void UUtilityAIComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
     {
         if (CurrentAction)
         {
-            UTILITY_LOG(Warning, "%s - Current Action: %s", 
+            UTILITY_LOG(Verbose, "%s - Current Action: %s",
                    *OwnerController->GetName(), *CurrentAction->ActionName);
         }
         else
         {
-            UTILITY_LOG(Warning, "%s - No Action", 
+            UTILITY_LOG(Verbose, "%s - No Action",
                    *OwnerController->GetName());
         }
         LastStatusLogTime = CurrentTime;
         
-        // Force a detailed log on next evaluation
-        bPendingDebugLog = true;
     }
+}
+
+void UUtilityAIComponent::StopCurrentAction()
+{
+    if (!CurrentAction || !OwnerController) return;
+    UUtilityActionBase* Previous = CurrentAction;
+    CurrentAction = nullptr;
+    Previous->Exit(OwnerController);
+    if (GetWorld()) Previous->MarkExecutionTime(GetWorld()->GetTimeSeconds());
 }
 
 void UUtilityAIComponent::EvaluateAndDecide()
 {
-    if (AvailableActions.Num() == 0) return;
+    // End completed or failed interactions even if the same action would win again.
+    if (auto* Smart = Cast<UAction_SmartObject>(CurrentAction); Smart && Smart->IsFinished())
+        StopCurrentAction();
+    if (AvailableActions.IsEmpty()) { StopCurrentAction(); return; }
+    if (auto* Attack = Cast<UAction_Attack>(CurrentAction); Attack && !Attack->PrepareTarget(OwnerController))
+        StopCurrentAction();
 
     UUtilityActionBase* BestAction = nullptr;
-    float BestScore = -1.0f;
+    float BestScore = 0.0f;
     
     UUtilityActionBase* RunnerUpAction = nullptr;
-    float RunnerUpScore = -1.0f;
+    float RunnerUpScore = 0.0f;
 
     UNPCMentalState* State = OwnerController->MentalState;
     
@@ -225,15 +261,15 @@ void UUtilityAIComponent::EvaluateAndDecide()
     // 只有在收到刺激请求时才打印，或者你也可以保留定时的 Summary
     // Only log when requested (by stimulus), or maintain periodic summary if preferred.
     // User requested "Only log calculation after stimulus", so we prioritize bPendingDebugLog.
-    bool bShouldLog = bPendingDebugLog;
+    const bool bShouldLog = bPendingDebugLog && UE_LOG_ACTIVE(LogAINPCUtility, Verbose);
     
     // 如果想要保留偶尔的心跳日志，可以取消下面这行的注释，但 CalculateScore 的详细日志只会由 bPendingDebugLog 控制
     // if (!bShouldLog) { static float LastLog = 0; if (GetWorld()->GetTimeSeconds() - LastLog > 5.0f) { bShouldLog = true; LastLog = GetWorld()->GetTimeSeconds(); } }
 
     if (bShouldLog)
     {
-        UTILITY_LOG(Warning, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-        UTILITY_LOG(Warning, "[%s] Evaluating Actions (Count: %d) [Triggered]", *PersonalityID, AvailableActions.Num());
+        UTILITY_LOG(Verbose, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+        UTILITY_LOG(Verbose, "[%s] Evaluating Actions (Count: %d) [Triggered]", *PersonalityID, AvailableActions.Num());
         
         // 显示当前正在执行的 Action
         if (CurrentAction)
@@ -247,19 +283,45 @@ void UUtilityAIComponent::EvaluateAndDecide()
     }
 
     // --- 遍历打分 ---
+    // Only compare native, eligible meals when a resident is critically hungry.
+    const bool bHungryResident = OwnerController->bEvaluateResidentNeeds && State &&
+        State->Hunger >= .85f && State->Perceived_Threat < .4f;
+    UUtilityActionBase* BestEatingCandidate = nullptr;
+    float BestEatingScore = 0.f;
+    bool bHasThreat = false;
     float CurrentActionScore = 0.0f; // Track UNMODIFIED score of the currently active action
 
     for (UUtilityActionBase* Action : AvailableActions)
     {
         // 调用 Action 自身的算分逻辑
         // Pass bShouldLog (which is true if bPendingDebugLog is true) to enable detailed calculation logs
-        float BaseScore = Action->CalculateScore(State, OwnerController, bShouldLog);
-        float Score = BaseScore; // Score will be modified by bonuses
+        const float Score = Action->CalculateScore(State, OwnerController, bShouldLog);
+        if (!FMath::IsFinite(Score) || Score <= 0.f) continue;
+        if (auto* Attack = Cast<UAction_Attack>(Action))
+        {
+            if (Attack != CurrentAction && !Attack->PrepareTarget(OwnerController)) continue;
+        }
+        else if (Action->bNeedsTarget)
+        {
+            auto* System = GetWorld()->GetSubsystem<UTargetSelectionSubsystem>();
+            if (!System || !System->SelectTarget(OwnerController, Action->TargetContext, Action->TargetConfigOverride)) continue;
+        }
+
+
+        if (bHungryResident)
+        {
+            bHasThreat |= Action->Priority >= EActionPriority::Threat || Action->IsA<UAction_Attack>();
+            if (Action->ActivityTag.MatchesTag(AINPCTags::Interaction_Eat) && Score > BestEatingScore)
+            {
+                BestEatingCandidate = Action;
+                BestEatingScore = Score;
+            }
+        }
 
         // Capture Current Action Score (UNMODIFIED for transition logic)
         if (Action == CurrentAction)
         {
-            CurrentActionScore = BaseScore;
+            CurrentActionScore = Score;
         }
 
         // 🔍 调试：只在触发时打印分数
@@ -295,11 +357,21 @@ void UUtilityAIComponent::EvaluateAndDecide()
     }
 
     // 🧠 Report Decision Context (Conflict) to Cognition
+    bool bEmergencyHungerOverride = false;
+    if (BestEatingCandidate && !bHasThreat && BestAction &&
+        (BestAction->Priority < EActionPriority::Needs || BestAction->ActivityTag.MatchesTag(AINPCTags::Interaction_Rest)))
+    {
+        RunnerUpAction = BestAction;
+        RunnerUpScore = BestScore;
+        BestAction = BestEatingCandidate;
+        BestScore = BestEatingScore;
+        bEmergencyHungerOverride = true;
+    }
     if (OwnerController && BestAction && RunnerUpAction && BestScore > 0.0f)
     {
         if (UCognitionComponent* CognitionComp = OwnerController->FindComponentByClass<UCognitionComponent>())
         {
-            float ConflictMetric = (BestScore - RunnerUpScore) / BestScore;
+            const float ConflictMetric = bEmergencyHungerOverride ? 1.f : (BestScore - RunnerUpScore) / BestScore;
             CognitionComp->ReportDecisionContext(BestAction->ActionName, RunnerUpAction->ActionName, ConflictMetric);
         }
     }
@@ -308,21 +380,26 @@ void UUtilityAIComponent::EvaluateAndDecide()
     {
         if (BestAction)
         {
-            AINPC_LOG(Warning, "[%s] 🏆 Best Action: %s (Score: %.3f)", 
+            AINPC_LOG(Verbose, "[%s] 🏆 Best Action: %s (Score: %.3f)",
                    *PersonalityID, *BestAction->ActionName, BestScore);
         }
         else
         {
-            AINPC_LOG_ERROR("[%s] ⚠️ No valid action found!", *PersonalityID);
+            UTILITY_LOG(Verbose, "[%s] No eligible action", *PersonalityID);
         }
-        UE_LOG(LogTemp, Warning, TEXT("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"));
+        UE_LOG(LogTemp, Verbose, TEXT("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"));
         // Reset the request flag
         bPendingDebugLog = false;
     }
 
     // --- 状态切换 ---
     // 只有当最佳动作不同于当前动作时才考虑切换
-    if (BestAction && BestAction != CurrentAction)
+    if (!BestAction)
+    {
+        if (CurrentAction && CurrentActionScore <= 0.f) StopCurrentAction();
+        return;
+    }
+    if (BestAction != CurrentAction)
     {
         // ✅ Use centralized Transition System
         // Pass CurrentActionScore
@@ -336,23 +413,26 @@ void UUtilityAIComponent::EvaluateAndDecide()
         UUtilityActionBase* OldAction = CurrentAction;
 
         // 退出旧的
-        if (CurrentAction)
-        {
-            CurrentAction->Exit(OwnerController);
-        }
-
-        // 进入新的
+        StopCurrentAction();
         CurrentAction = BestAction;
         CurrentAction->Enter(OwnerController);
+        if (auto* Smart = Cast<UAction_SmartObject>(CurrentAction); Smart && Smart->IsFinished())
+        {
+            StopCurrentAction();
+            return;
+        }
+        if (auto* Attack = Cast<UAction_Attack>(CurrentAction); Attack && !Attack->HasPreparedTarget())
+        {
+            StopCurrentAction();
+            return;
+        }
 
         // Store score for inertia comparison
         CurrentAction->LastScore = BestScore;
 
-        // 记录时间用于冷却计算
-        CurrentAction->MarkExecutionTime(GetWorld()->GetTimeSeconds());
 
         // 打印切换日志
-        AINPC_LOG(Warning, "[%s] ✅ Switch Action: %s (Score: %.2f, Priority: %d)",
+        AINPC_LOG(Log, "[%s] ✅ Switch Action: %s (Score: %.2f, Priority: %d)",
                   *PersonalityID, *CurrentAction->ActionName, BestScore, (int32)CurrentAction->Priority);
 
         // ✅ Broadcast Action Change (Observation System)
@@ -381,6 +461,7 @@ bool UUtilityAIComponent::CanTransition(UUtilityActionBase* Current, UUtilityAct
     // If current action computes to ~0 score, it implies it cannot run.
     // BUT: If current action is within its ActionDuration, don't yield —
     // the score is low because need is being satisfied, not because the action is invalid.
+    if (Current->CheckExitConditions(OwnerController->MentalState, OwnerController)) return true;
     if (CurrentScore <= 0.1f && !Current->IsWithinDuration(CurrentTime))
     {
         UE_LOG(LogTemp, Log, TEXT("[Transition] Current Action %s Score is low (%.3f) - Forcing Yield to %s"),
@@ -401,11 +482,18 @@ bool UUtilityAIComponent::CanTransition(UUtilityActionBase* Current, UUtilityAct
         }
         else
         {
-            UE_LOG(LogTemp, Warning, TEXT("[Transition] ⚡ Emergency: %s(Threat+) breaks %s Commitment!"),
+            UE_LOG(LogTemp, Verbose, TEXT("[Transition] ⚡ Emergency: %s(Threat+) breaks %s Commitment!"),
                    *Candidate->ActionName, *Current->ActionName);
             return true;
         }
     }
+
+    // A valid meal can displace optional activity once the commitment has ended.
+    if (OwnerController->bEvaluateResidentNeeds && (Current->Priority < EActionPriority::Needs ||
+        Current->ActivityTag.MatchesTag(AINPCTags::Interaction_Rest)) &&
+        Candidate->ActivityTag.MatchesTag(AINPCTags::Interaction_Eat) && OwnerController->MentalState &&
+        OwnerController->MentalState->Hunger >= .85f && OwnerController->MentalState->Perceived_Threat < .4f)
+        return true;
 
     // Rule 2: Priority-Scaled Inertia
     // Priority difference modulates the inertia threshold:
@@ -443,14 +531,5 @@ bool UUtilityAIComponent::CanTransition(UUtilityActionBase* Current, UUtilityAct
     }
 
     // Rule 3: Data-Driven Exit Conditions
-    if (OwnerController && OwnerController->MentalState)
-    {
-        if (Current->CheckExitConditions(OwnerController->MentalState, OwnerController))
-        {
-            UE_LOG(LogTemp, Log, TEXT("[Transition] %s exit conditions met -> allowing switch to %s"),
-                   *Current->ActionName, *Candidate->ActionName);
-        }
-    }
-
     return true;
 }

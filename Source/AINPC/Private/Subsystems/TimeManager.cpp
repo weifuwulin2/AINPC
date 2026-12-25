@@ -15,17 +15,17 @@ void UTimeManager::Deinitialize()
 
 void UTimeManager::AdvanceTime(float DeltaSeconds)
 {
-	if (RealSecondsPerGameHour <= 0.0f) return;
+	if (!FMath::IsFinite(RealSecondsPerGameHour) || RealSecondsPerGameHour <= 0.f ||
+		!FMath::IsFinite(DeltaSeconds) || DeltaSeconds <= 0.f) return;
 
-	float GameHoursDelta = DeltaSeconds / RealSecondsPerGameHour;
-	CurrentHour += GameHoursDelta;
-
-	// Loop day
-	if (CurrentHour >= 24.0f)
+	const double TotalHours = CurrentHour + double(DeltaSeconds) / RealSecondsPerGameHour;
+	if (!FMath::IsFinite(TotalHours) || TotalHours < 0. || TotalHours / 24. >= double(MAX_int32) - CurrentDay + 1.) return;
+	const int32 DaysAdvanced = FMath::FloorToInt(TotalHours / 24.);
+	CurrentHour = FMath::Fmod(TotalHours, 24.);
+	if (DaysAdvanced > 0)
 	{
-		CurrentHour -= 24.0f;
-		LastIntegerHour = -1; // Reset to allow 0 hour trigger
-		CurrentDay++;
+		CurrentDay += DaysAdvanced;
+		LastIntegerHour = -1;
 		OnDayChanged.Broadcast(CurrentDay);
 		UE_LOG(LogTemp, Log, TEXT("[TimeManager] Day Changed: Day %d"), CurrentDay);
 	}

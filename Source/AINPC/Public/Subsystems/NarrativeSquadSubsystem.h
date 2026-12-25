@@ -262,6 +262,8 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Narrative Squad")
 	FString GetMemberContext(AActor* NPC) const;
 
+	FName GetMemberRole(AActor* NPC) const;
+
 	/** 
 	 * Helper: Finds all Cognition-capable NPCs in radius and assigns them to the squad with the given role.
 	 */

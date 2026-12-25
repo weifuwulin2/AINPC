@@ -105,7 +105,7 @@ enum class EActionPriority : uint8
 // Comparison Operators (for Exit Conditions)
 // =========================================================
 UENUM(BlueprintType)
-enum class EComparisonOperator : uint8
+enum class EUtilityComparisonOperator : uint8
 {
     LessThan,
     LessThanOrEqual,
@@ -128,7 +128,7 @@ struct FActionExitCondition
     
     // Comparison operator (e.g., LessThan)
     UPROPERTY(EditAnywhere, BlueprintReadOnly)
-    EComparisonOperator Operator = EComparisonOperator::LessThan;
+    EUtilityComparisonOperator Operator = EUtilityComparisonOperator::LessThan;
     
     // Threshold value (e.g., 0.2)
     UPROPERTY(EditAnywhere, BlueprintReadOnly)

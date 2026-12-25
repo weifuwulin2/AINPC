@@ -14,6 +14,7 @@
 #include "UtilityAI/MentalStateInterpolation.h"
 #include "UtilityAI/UNPCMentalState.h"
 #include "Actions/Action_TalkTo.h"
+#include "Actions/Action_SmartObject.h"
 #include "Social/FactionSubsystem.h"
 #include "Subsystems/TargetSelectionSubsystem.h"
 #include "Subsystems/NarrativeSquadSubsystem.h" // ✅ Added for plot mode action observation suppression
@@ -246,6 +247,15 @@ void USensoryComponent::HandleTargetPerceived(AActor* Actor, FAIStimulus Stimulu
 
     if (Stimulus.WasSuccessfullySensed())
     {
+        const APawn* SensedPawn = Cast<APawn>(Actor);
+        const bool bPlayerPawn = SensedPawn && SensedPawn->IsPlayerControlled();
+        const bool bPlayerSight = bPlayerPawn && Stimulus.Type.Name != "Default__AISense_Hearing";
+        if (bPlayerSight)
+        {
+            const auto* U = GetOwner()->FindComponentByClass<UUtilityAIComponent>();
+            const auto* Action = U ? Cast<UAction_SmartObject>(U->CurrentAction) : nullptr;
+            if (Action && Action->GetInteractionTarget() && Action->SmartObjectTag == AINPCTags::Interaction_Rest) return;
+        }
         // ✅ Action Observation System: Subscribe to NPC's action changes
         // Only subscribe to AI-controlled NPCs (not player or simple objects)
         if (APawn* Pawn = Cast<APawn>(Actor))
@@ -262,7 +272,7 @@ void USensoryComponent::HandleTargetPerceived(AActor* Actor, FAIStimulus Stimulu
         // Suppress PLAYER vision events during conversation, but allow Enemy/Danger events
         if (AUtilityAIController* UAICon = Cast<AUtilityAIController>(GetOwner()))
         {
-            if (UAICon->bInConversation)
+            if (UAICon->bInConversation && !bPlayerSight)
             {
                 // Only suppress non-hostile targets (player)
                 // 只抑制非敌对目标（玩家），敌人仍然可以打断对话
@@ -384,12 +394,11 @@ void USensoryComponent::HandleTargetPerceived(AActor* Actor, FAIStimulus Stimulu
 				}
             }
         }
-        // 优先级 2: 玩家是中等优先级（进入累积系统）
-        // Priority 2: Player is medium priority (enters accumulation system)
-        else if (Actor->ActorHasTag("Player"))
+        // UE sight sends acquisition once, not once per frame. Preserve the
+        // native target cooldown and commit a neutral player sighting immediately.
+        else if (bPlayerSight || Actor->ActorHasTag("Player"))
         {
-            Magnitude = 0.3f; // 玩家：中等重要性，需要累积 (Player: Medium importance, requires accumulation)
-			AINPC_LOG(Warning, "[Sensory] → Player detected! Magnitude set to 0.3");
+            Magnitude = bPlayerSight ? 0.5f : 0.3f;
         }
         // 优先级 3: 同阵营（友军）
         // Priority 3: Same faction (friendly)
@@ -556,28 +565,13 @@ void USensoryComponent::ReceiveSpeech(AActor* Speaker, FString Message)
     
     AINPC_LOG(Warning, "💬 SPEECH RECEIVED from %s: \"%s\"", *SpeakerName, *Message);
 
-    // 2. Format message for display
-    FString FormattedMsg = FString::Printf(TEXT("%s: %s"), *SpeakerName, *Message);
-
-    // 3. Trigger EmotionDisplayComponent
-    if (AActor* ActorToCheck = Cast<AActor>(Speaker))
+    // AI speech has already been shown by OnEmotionChanged on the speaker.
+    if (APawn* Source = Cast<APawn>(Speaker); Source && Source->IsPlayerControlled())
     {
-        UEmotionDisplayComponent* EmotionComp = ActorToCheck->FindComponentByClass<UEmotionDisplayComponent>();
-        if (!EmotionComp)
-        {
-            if (APawn* P = Cast<APawn>(ActorToCheck))
-            {
-               if (AController* C = P->GetController())
-               {
-                   EmotionComp = C->FindComponentByClass<UEmotionDisplayComponent>();
-               }
-            }
-        }
-
-        if (EmotionComp)
-        {
-            EmotionComp->ShowSpeechBubble(Message);
-        }
+        auto* Display = Source->FindComponentByClass<UEmotionDisplayComponent>();
+        if (!Display && Source->GetController())
+            Display = Source->GetController()->FindComponentByClass<UEmotionDisplayComponent>();
+        if (Display) Display->ShowSpeechBubble(Message);
     }
 
     // 4. Generate Semantic Event - with topic continuation guidance
@@ -596,7 +590,7 @@ void USensoryComponent::ReceiveSpeech(AActor* Speaker, FString Message)
     // ✅ 5. Player Speech Interruption Logic (打断机制)
     // When PLAYER speaks to this NPC, boost Loneliness to trigger Social directive
     // This will interrupt Sleep/Eat actions and make the NPC respond
-    if (Speaker && Speaker->ActorHasTag(TEXT("Player")))
+    if (const APawn* Source = Cast<APawn>(Speaker); Source && Source->IsPlayerControlled())
     {
         if (AUtilityAIController* UAICon = Cast<AUtilityAIController>(GetOwner()))
         {
@@ -634,15 +628,6 @@ void USensoryComponent::HandleDeath(AActor* DeadActor, AActor* Killer)
 {
     if (!DeadActor) return;
 
-    // ✅ Notify TargetSelectionSubsystem immediately (event-driven cache invalidation)
-    // 立即通知 TargetSelectionSubsystem（事件驱动的缓存失效）
-    if (UWorld* World = GetWorld())
-    {
-        if (UTargetSelectionSubsystem* TargetSubsystem = World->GetSubsystem<UTargetSelectionSubsystem>())
-        {
-            TargetSubsystem->NotifyTargetDied(DeadActor);
-        }
-    }
 
     AActor* Owner = GetOwner();
     bool bIsSelfDeath = (DeadActor == Owner);

@@ -75,6 +75,7 @@ namespace AINPCTags
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(Intention_Investigate, "Intention.Investigate", "LLM Intention: Investigate");
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(Intention_Beg, "Intention.Beg", "LLM Intention: Beg");
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(Intention_Work, "Intention.Work", "LLM Intention: Work");
+	UE_DEFINE_GAMEPLAY_TAG_COMMENT(Intention_Work_Command, "Intention.Command", "Command a squad");
 
 	// Trauma
 	UE_DEFINE_GAMEPLAY_TAG_COMMENT(Trauma_Fire,           "Trauma.Fire", "Trauma: Fire");

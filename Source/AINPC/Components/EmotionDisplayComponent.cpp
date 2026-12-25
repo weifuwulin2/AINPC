@@ -223,6 +223,11 @@ void UEmotionDisplayComponent::CreateWidgetComponents()
 	}
 }
 
+void UEmotionDisplayComponent::SetNameplateVisible(bool bVisible)
+{
+	if (IsValid(NameplateWidgetComponent)) NameplateWidgetComponent->SetVisibility(bVisible);
+}
+
 void UEmotionDisplayComponent::UpdateNameplate(const FString& Name, const FString& Personality, const FString& Profession, const FString& Faction)
 {
 	if (!NameplateWidgetComponent)
@@ -306,12 +311,6 @@ void UEmotionDisplayComponent::BindToCognitionEvents()
 
 void UEmotionDisplayComponent::OnEmotionChanged(const FMentalState& NewState)
 {
-	// 防抖动：只在情绪真正改变时才显示
-	// Debounce: Only show when emotion actually changes
-	static FString LastEmotion = TEXT("");
-	static FString LastSpeech = TEXT("");
-	
-	// 当情绪变化时，显示对应的 emoji
 	// When emotion changes, display corresponding emoji
 	if (!NewState.Emotion.IsEmpty() && NewState.Emotion != TEXT("Neutral"))
 	{
@@ -476,6 +475,7 @@ void UEmotionDisplayComponent::HideEmotion()
 
 void UEmotionDisplayComponent::HideSpeechBubble()
 {
+	LastSpeech.Reset();
 	if (SpeechBubbleWidgetComponent)
 	{
 		SpeechBubbleWidgetComponent->SetVisibility(false);
