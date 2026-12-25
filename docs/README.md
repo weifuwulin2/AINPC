@@ -36,7 +36,7 @@ Welcome to the AINPC Knowledge Base. This index serves as the central hub for al
 *   [**Bug Fixes Patch**](guides/BugFixes_Patch.md) - Guide for applying recent fixes
 *   [**Faction Not Loading**](troubleshooting/Faction_Not_Loading_Fix.md) - Troubleshooting Faction initialization issues.
 *   [**Dreaming System Test**](guides/Dreaming_Test_Guide.md) - Validating the memory consolidation system.
-*   [**Commit Log**](../GIT_COMMIT_MESSAGES.md) - History of git commit messages.
+*   [**Commit Log**](../AI/maintenance/GIT_COMMIT_MESSAGES.md) - History of git commit messages.
 *   [**Changelog**](../CHANGELOG.md) - Version history.
 
 ### 🔄 System Updates
@@ -48,9 +48,9 @@ Welcome to the AINPC Knowledge Base. This index serves as the central hub for al
 *   [**Action Transition System Plan**](design/Action_Transition_System_Plan.md) - **(Implemented)** Unified, priority-based action transition system that replaced scattered logic.
 
 ### 📊 Reports
-*   [**Executive Summary**](reports/EXECUTIVE_SUMMARY.md)
-*   [**Final Progress Report**](reports/FINAL_PROGRESS_REPORT.md)
-*   [**Concurrent Request Fix**](reports/Bug4_Fix_Report.md)
+*   [**Executive Summary**](../AI/reports/history/EXECUTIVE_SUMMARY.md)
+*   [**Final Progress Report**](../AI/reports/2026-01-03/FINAL_PROGRESS_REPORT.md)
+*   [**Concurrent Request Fix**](../AI/reports/2026-01-03/Bug4_Fix_Report.md)
 
 ---
 *Last Updated: 2026-02-03*

@@ -1,8 +1,39 @@
 # Git Commit Messages Log
 
+## [2026-12-26] 统一 AINPC 项目资料、DeepSeek 派工和英灵殿
+
+**范围**　团队工作流与项目资料。以 main 的 UE 5.6 工程为基础，保留 UE 5.9 余烬村分支的规划与验收记录，区分适用版本。
+
+- 收拢项目笔记、提交记录、评审和工作流。修订 AGENTS、README 和 docs 索引。移除过期实习任务、求职计划、旧文件列表和 Test 构建缓存。保留设计和指南。
+- 接入 gamedev-work 的 20 岗派工。增加按需求和文件查岗、并发保护、文本范围校验、只读复核、候选补丁和用量回执。原始请求结果留在本地的 AI/Archive。
+- 建立英灵殿与荣耀榜，由 Codex 独立验收并署名表彰。派工时可选择有效案例摘要。
+- 验证见[调度验收报告](../reports/2026-12-26/DeepSeek_Dispatch.md)。本次不升级引擎、不修改游戏代码或资产。回滚时按本次整理提交整体还原入口及旧目录，避免单独删除 AI 正文造成断链。
+
 This file contains a log of commit messages for the AINPC project.
 
 ---
+
+## [2026-02-20] Add Reputation Reaction System and LLM Social Impact Classification
+**Type**: feat/refactor
+**Scope**: ReputationReactionSubsystem, CognitionComponent, LLMCommunicator, Action_Attack, SocialGameplayTags
+**Description**:
+- Added `UReputationReactionSubsystem` (WorldSubsystem) that subscribes to EventBus and calls `ModifyReputation` on `FactionReputationComponent` when social/combat events occur. Supports optional DataTable override for designer tuning; built-in default rules cover Combat.Damage, Death.Witnessed, Social.Conflict.Insult, Social.Interact.Compliment/Threat/Gift/Beg.
+- Added `FSocialImpact` struct to `FMentalState` (Verb/Target/Magnitude fields). Extended `BuildRoleplaySystemPrompt` JSON schema with `social_impact` field; LLM now classifies social acts (Insult/Compliment/Threat/Gift/Beg/None) alongside the mental state. Added `social_impact` parsing in `SendRoleplayRequest`.
+- Added `UCognitionComponent::PublishSocialImpactEvent` — maps verb strings to GameplayTags and broadcasts `FSemanticEvent` to EventBus in `OnLLMReply` when `SocialImpact.Verb != None`.
+- Added four new GameplayTags: `Social.Interact.Compliment`, `Social.Interact.Threat`, `Social.Interact.Gift`, `Social.Interact.Beg`.
+- Removed all StateTree references from `Action_Attack` pipeline: replaced StateTree-driven combat with a direct C++ `ECombatPhase` state machine (ChoosingAttack/Attacking/Repositioning) in `Execute_Implementation`. Removed StateTree fields from `FUtilityActionConfig` in `UtilityActionBase.h` and StateTree config injection block from `UtilityAIComponent.cpp`.
+
+---
+
+## [2026-02-17] Add Village Scenario Spawner Pipeline and Test Guide
+**Type**: feat/docs
+**Scope**: VillageSpawner, VillageScenarioTypes, NPCDefinitionComponent, Documentation
+**Description**:
+- Added `FVillageScenarioRow` + role/seed structs for `DT_VillageScenarios` authoring (required roles, optional roles, fixed names, key relationship seeds).
+- Added `AVillageSpawner` for Play-time batch spawn from scenario templates, including village assignment, key seed application, and fallback village relationship rebuild.
+- Added startup profession sanity diagnostics (`ProfessionID`, goal directive/activity, utility action count, current action) for spawned NPCs.
+- Added `bSkipTemplateLoadOnBeginPlay` and `SetNameIDOverride` to `UNPCDefinitionComponent` for deferred spawner-safe initialization.
+- Added `docs/guides/Village_Scenario_Spawner_Test_Guide.md` and linked it in `docs/README.md`.
 
 ## [2026-02-12] Fix Eat Action Premature Interruption (Self-Score Undermining)
 **Type**: fix
@@ -932,3 +963,61 @@ This file contains a log of commit messages for the AINPC project.
 - `Source/AINPC/Public/Social/SocialGameplayTags.h`
 - `docs/design/WorldDirector_Companion_Design.md` (New)
 
+
+## [2026-02-17] Add NPC-to-NPC Social Bonds MVP and Maintenance Review
+**Type**: feat/fix/docs
+**Scope**: Social Relationship, FactionReputationComponent, CognitionComponent
+**Description**:
+- Added qualitative relationship model with ESocialBondType + FSocialBond, and stable identity lookup via GetNameID().
+- Extended UFactionReputationComponent with SocialBonds, GetStableSocialID, GetRelationshipSummaryTowards, and OnRelationshipChanged delegate.
+- Updated ModifyReputation to persist semantic bond transitions, emit reflection events on threshold crossing, and record history.
+- Injected current focus-target relationship summary into CognitionComponent prompt context.
+- Per maintenance protocol, added test guide docs/guides/Social_Relationship_System_Test_Guide.md and updated docs index/changelog.
+
+## [2026-02-17] Implement Relationship Seed MVP (Lazy Initialization)
+**Type**: feat/docs
+**Scope**: FactionSubsystem, FactionReputationComponent, SocialTypes
+**Description**:
+- Added `FRelationshipSeedRow` DataTable schema for fixed NPC-to-NPC bootstrap relationships.
+- Extended `UFactionSubsystem` with runtime relationship seed matrix and `TryGetSeedRelationship()` query API.
+- Updated `UFactionReputationComponent::GetAttitudeTowards()` to resolve seed relationships before faction baseline and lazily cache them into `SocialBonds`.
+- Updated `ModifyReputation()` to use seed-derived initial attitude when available and preserve seeded summaries on first update.
+- Replaced hardcoded same-faction `100` fallback with configurable `DefaultIntraFactionAttitude` (default `60`) when no explicit self-entry exists.
+- Added design doc `docs/design/Social_Relationship_Seed_MVP_Design.md` and updated docs index/test guide.
+
+## [2026-02-17] Add Village NPC Registry & Initial Social Bootstrap
+**Type**: feat/docs
+**Scope**: NPCVillageSubsystem, NPCDefinitionComponent, FactionReputationComponent
+**Description**:
+- Added `UNPCVillageSubsystem` to maintain village-level NPC membership and bootstrap initial same-village social bonds.
+- Added `VillageID` to `FNPCDefinitionRow` and `UNPCDefinitionComponent`, and auto-registration to village subsystem after modular identity initialization.
+- Added `UFactionReputationComponent::EnsureInitialRelationshipWith` so initial bootstrap can prefer fixed seeds and fall back to deterministic generated attitudes.
+- Implemented deterministic village fallback attitude model (faction baseline + profession tier bias + stable-hash noise).
+- Added test document `docs/guides/Village_Social_Initialization_Test_Guide.md` and linked it in docs index.
+
+## [2026-02-17] Refine Village Bootstrap Policy (Empty VillageID + Profession Mapping)
+**Type**: fix/docs
+**Scope**: NPCVillageSubsystem, NPCDefinitionComponent
+**Description**:
+- Changed policy so empty `VillageID` skips village registration/bootstrap by default, preventing non-village NPCs from getting village social edges.
+- Added optional compatibility switch `bUseDefaultVillageIDWhenMissing` to enable fallback to `DefaultVillageID` when desired.
+- Replaced keyword-based social tier inference with explicit `LeaderProfessionIDs` / `NobleProfessionIDs` (existing `DT_Professions` row names).
+- Updated village test guide and design doc to cover empty `VillageID` behavior and optional fallback mode.
+
+## [2026-02-17] Add Dynamic Village Territory Claims (Building-Driven)
+**Type**: feat/docs
+**Scope**: NPCVillageSubsystem
+**Description**:
+- Added territory claim model (`FVillageTerritoryClaim`) with VillageID, center/radius, priority, and optional source actor.
+- Added runtime APIs: `ClaimTerritory`, `ClaimTerritoryFromActor`, `RevokeTerritoryBySource`.
+- Added location-based village resolution and reassignment APIs: `ResolveVillageByLocation`, `RefreshNPCVillageByLocation`, `RefreshAllNPCVillageAssignments`.
+- Added automatic claim cleanup/revoke via source actor destruction callback.
+- Updated design/test docs with dynamic territory scenarios (house built -> territory claimed -> NPC reassigned).
+
+## [2026-02-19] Add Dedicated Combat StateTree Log Category
+**Type**: chore/docs
+**Scope**: CombatStateTreeUtility, Logging
+**Description**:
+- Added new global log category `LogAINPCCombatStateTree` in `AINPC.h/.cpp`.
+- Added helper macro `COMBAT_ST_LOG` for consistent StateTree combat debug output.
+- Migrated `CombatStateTreeUtility.cpp` debug logs from `LogTemp` to `COMBAT_ST_LOG` so logs can be filtered independently in Output Log.

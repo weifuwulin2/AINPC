@@ -1,0 +1,16 @@
+[
+  {
+    "id": "honor-tick-evidence",
+    "owner": "DS07",
+    "mode": "review",
+    "goal": "荣耀榜挑战 · 找出注释与执行之间的差异。只读核对 UtilityAIComponent 的 Tick 间隔，解释为什么玩家看到的决策频率可能不同。",
+    "read": [
+      "Source/AINPC/Components/UtilityAIComponent.cpp#L1-L24"
+    ],
+    "write_files": [],
+    "acceptance": [
+      "指出赋值和单位，区分注释与事实。说明能否仅靠构造函数断定实际决策频率。",
+      "给出另一个岗位可以独立执行的最小对照，标清待验证之处。"
+    ]
+  }
+]

@@ -1,5 +1,7 @@
 # AINPC 项目架构注意事项
 
+当前系统路径与协作边界见[运行架构](ARCHITECTURE.md)。下文保留配置经验，实际组件归属以构造函数与蓝图为准。
+
 ## 🏗️ 核心架构约定
 
 ### 1. Component 所有权位置 ⚠️ **关键**
@@ -10,11 +12,12 @@ Controller (AUtilityAIController):
   ├── MemoryComponent
   ├── SensoryComponent
   ├── GoalComponent
+  ├── MetabolismComponent
+  ├── EmotionDisplayComponent
   ├── UtilityAIComponent
   └── MentalState (UNPCMentalState*)
 
-Pawn:
-  ├── EmotionDisplayComponent
+Pawn (ACombatEnemy):
   └── NPCDefinitionComponent
 ```
 
@@ -120,7 +123,7 @@ static const float DirectiveMatchMultiplier = 1.5f;
 ## 📁 关键文件路径
 
 ### 配置文件
-- **Actions**: `Content/AINPC/Datatable/DT_NPC_Actions1` (DataTable Asset)
+- **Actions**: `Content/AINPC/Datatable/DT_NPC_Actions` (DataTable Asset)
 - **Personalities**: `Content/AINPC/Datatable/DT_Personalities`
 - **Professions**: `Content/AINPC/Datatable/DT_Professions`
 
@@ -162,7 +165,7 @@ Flee: PersonalityInfluence { Neuroticism: 1.0 }
 5. [ ] 如果是 SmartObject，配置 `SmartObjectTag` + Animation
 
 添加新 Mental State 变量时：
-1. [ ] 在 `MentalStateTypes.h` 的 `MENTAL_STATE_FIELDS` 宏中添加
+1. [ ] 在 `MentalStateFields.h` 的 `MENTAL_STATE_FIELDS` 宏中添加
 2. [ ] 在 `MentalStateNames.h` 中添加对应常量
 3. [ ] 在 `PersonalityComponent::GetWeightForVariable` 中添加权重映射
 4. [ ] 如果需要 LLM 输出，更新 `LLMCommunicator` 的 Prompt
@@ -179,5 +182,5 @@ Flee: PersonalityInfluence { Neuroticism: 1.0 }
 
 ---
 
-**最后更新**: 2026-01-21  
+**最后更新** 2026-12-26
 **维护者**: AI + User
